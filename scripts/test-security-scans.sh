@@ -122,6 +122,7 @@ run_case "zizmor blocking fails with findings" 1 "$work/zizmor-step.sh" "$work/z
 run_case "zizmor blocking passes on a clean workflow" 0 "$work/zizmor-step.sh" "$work/z-clean" "${Z[@]}" BLOCKING=true
 run_case "zizmor refuses an invalid min-severity" 2 "$work/zizmor-step.sh" "$work/z-bad" MIN_SEVERITY=severe GH_TOKEN= BLOCKING=false
 run_case "zizmor fails when the SARIF pass fails" 3 "$work/zizmor-step.sh" "$work/z-bad" "${Z[@]}" BLOCKING=false PATH="$work/shim:$PATH"
+if [ -e "$(dirname "$LAST_SUMMARY")/out/zizmor.sarif" ]; then echo "FAIL zizmor left a partial SARIF file after a failed SARIF pass"; fail=1; else echo "ok   zizmor removed the partial SARIF file"; fi
 run_case "zizmor with a repository json.py" 0 "$work/zizmor-step.sh" "$work/z-shadow" "${Z[@]}" BLOCKING=false SHADOW_MARKER="$work/z-shadow.marker"
 check_shadow "zizmor" "$work/z-shadow.marker"
 run_case "zizmor passes with nothing to scan" 0 "$work/zizmor-step.sh" "$work/z-none" "${Z[@]}" BLOCKING=true

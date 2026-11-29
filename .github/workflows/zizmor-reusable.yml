@@ -125,6 +125,8 @@ jobs:
           # The SARIF pass must also succeed, or the report artifact would hold
           # an empty or partial SARIF file while the JSON looks complete.
           if [ "$src" -ne 0 ] && { [ "$src" -lt 10 ] || [ "$src" -gt 14 ]; }; then
+            # Never leave an empty or partial SARIF file in the artifact.
+            rm -f "$OUT_DIR/zizmor.sarif"
             echo "::error::zizmor SARIF output failed (exit $src)"; tail -n 20 "$OUT_DIR/zizmor-sarif.log"; exit "$src"
           fi
           python3 -I - "$OUT_DIR/zizmor.json" <<'PY' >> "$GITHUB_STEP_SUMMARY"
