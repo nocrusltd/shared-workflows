@@ -105,15 +105,20 @@ jobs:
           echo "$SEVERITY" | grep -Eq '^(UNKNOWN|LOW|MEDIUM|HIGH|CRITICAL)(,(UNKNOWN|LOW|MEDIUM|HIGH|CRITICAL))*$' \
             || { echo "::error::severity must be a comma list of UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL"; exit 2; }
           mkdir -p "$OUT_DIR"
-          common=(--severity "$SEVERITY" --quiet --exit-code 0)
+          # --config '': never load a trivy.yaml from the scanned repository.
+          # A pull request could otherwise change the exit code or severity,
+          # or add a registry mirror that receives the GHCR token. Explicit
+          # flags only; .trivyignore is still honoured for triaged findings.
+          common=(--config '' --severity "$SEVERITY" --quiet --exit-code 0)
+          conv=(--config '' --severity "$SEVERITY" --exit-code 0 --format sarif)
           trivy fs --scanners vuln,misconfig "${common[@]}" --format json --output "$OUT_DIR/fs.json" .
-          trivy convert --format sarif --output "$OUT_DIR/fs.sarif" "$OUT_DIR/fs.json"
+          trivy convert "${conv[@]}" --output "$OUT_DIR/fs.sarif" "$OUT_DIR/fs.json"
           if [ -n "$IMAGE_REF" ]; then
             if [ "$GHCR_AUTH" = "true" ]; then
               export TRIVY_USERNAME="$GH_ACTOR" TRIVY_PASSWORD="$JOB_TOKEN"
             fi
             trivy image --scanners vuln "${common[@]}" --format json --output "$OUT_DIR/image.json" "$IMAGE_REF"
-            trivy convert --format sarif --output "$OUT_DIR/image.sarif" "$OUT_DIR/image.json"
+            trivy convert "${conv[@]}" --output "$OUT_DIR/image.sarif" "$OUT_DIR/image.json"
             unset TRIVY_USERNAME TRIVY_PASSWORD
           fi
           n="$(python3 - "$OUT_DIR" <<'PY'

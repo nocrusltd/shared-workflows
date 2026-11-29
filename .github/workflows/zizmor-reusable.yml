@@ -107,11 +107,17 @@ jobs:
           set +e
           zizmor --format json --min-severity "$MIN_SEVERITY" --no-progress . > "$OUT_DIR/zizmor.json" 2> "$OUT_DIR/zizmor.log"
           rc=$?
-          zizmor --format sarif --min-severity "$MIN_SEVERITY" --no-progress . > "$OUT_DIR/zizmor.sarif" 2>/dev/null
+          zizmor --format sarif --min-severity "$MIN_SEVERITY" --no-progress . > "$OUT_DIR/zizmor.sarif" 2> "$OUT_DIR/zizmor-sarif.log"
+          src=$?
           set -e
           # 0 = clean; 10-14 = findings by highest severity; anything else = tool error.
           if [ "$rc" -ne 0 ] && { [ "$rc" -lt 10 ] || [ "$rc" -gt 14 ]; }; then
             echo "::error::zizmor failed (exit $rc)"; tail -n 20 "$OUT_DIR/zizmor.log"; exit "$rc"
+          fi
+          # The SARIF pass must also succeed, or the report artifact would hold
+          # an empty or partial SARIF file while the JSON looks complete.
+          if [ "$src" -ne 0 ] && { [ "$src" -lt 10 ] || [ "$src" -gt 14 ]; }; then
+            echo "::error::zizmor SARIF output failed (exit $src)"; tail -n 20 "$OUT_DIR/zizmor-sarif.log"; exit "$src"
           fi
           python3 - "$OUT_DIR/zizmor.json" <<'PY' >> "$GITHUB_STEP_SUMMARY"
           import json, sys, collections

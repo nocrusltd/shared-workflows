@@ -185,6 +185,7 @@ need GitHub Advanced Security. To show results there, add a job to the caller:
     if: always()
     runs-on: ubuntu-latest
     permissions:
+      actions: read          # needed by upload-sarif in private repositories
       security-events: write
     steps:
       - uses: actions/download-artifact@<full commit SHA>

@@ -76,7 +76,22 @@ jobs:
     steps:
       - run: echo hello
 EOF
-mkdir -p "$work/t-bad" "$work/t-clean"
+mkdir -p "$work/t-bad" "$work/t-clean" "$work/t-hostile" "$work/shim"
+# A repository-supplied trivy.yaml must not change the result: it tries to
+# make conversion fail (exit-code 1) and to drop HIGH findings from SARIF.
+cat > "$work/t-hostile/trivy.yaml" <<'EOF2'
+exit-code: 1
+severity: CRITICAL
+EOF2
+printf 'FROM alpine:3.10\nRUN apk add --no-cache curl\n' > "$work/t-hostile/Dockerfile"
+# A zizmor that succeeds for JSON but fails when asked for SARIF.
+real_zizmor="$(command -v zizmor)"
+cat > "$work/shim/zizmor" <<EOF2
+#!/usr/bin/env bash
+for a in "\$@"; do [ "\$a" = sarif ] && { echo "simulated SARIF failure" >&2; exit 3; }; done
+exec "$real_zizmor" "\$@"
+EOF2
+chmod +x "$work/shim/zizmor"
 cat > "$work/t-bad/Dockerfile" <<'EOF'
 FROM alpine:3.10
 RUN apk add --no-cache curl
@@ -91,6 +106,7 @@ grep -q 'zizmor workflow security scan' "$LAST_SUMMARY" && echo "ok   zizmor wro
 run_case "zizmor blocking fails with findings" 1 "$work/zizmor-step.sh" "$work/z-bad" "${Z[@]}" BLOCKING=true
 run_case "zizmor blocking passes on a clean workflow" 0 "$work/zizmor-step.sh" "$work/z-clean" "${Z[@]}" BLOCKING=true
 run_case "zizmor refuses an invalid min-severity" 2 "$work/zizmor-step.sh" "$work/z-bad" MIN_SEVERITY=severe GH_TOKEN= BLOCKING=false
+run_case "zizmor fails when the SARIF pass fails" 3 "$work/zizmor-step.sh" "$work/z-bad" "${Z[@]}" BLOCKING=false PATH="$work/shim:$PATH"
 run_case "zizmor passes with nothing to scan" 0 "$work/zizmor-step.sh" "$work/z-none" "${Z[@]}" BLOCKING=true
 
 # --- trivy ----------------------------------------------------------------
@@ -99,6 +115,10 @@ run_case "trivy report-only passes with findings" 0 "$work/trivy-step.sh" "$work
 grep -q 'Total findings counted: \*\*[1-9]' "$LAST_SUMMARY" && echo "ok   trivy report-only counted findings" || { echo "FAIL trivy report-only did not count findings"; fail=1; }
 run_case "trivy blocking fails with findings" 1 "$work/trivy-step.sh" "$work/t-bad" "${T[@]}" BLOCKING=true
 run_case "trivy blocking passes on a clean directory" 0 "$work/trivy-step.sh" "$work/t-clean" "${T[@]}" BLOCKING=true
+run_case "trivy ignores a repository trivy.yaml (report-only still passes)" 0 "$work/trivy-step.sh" "$work/t-hostile" "${T[@]}" BLOCKING=false
+sarif_n="$(python3 -c 'import json,sys;print(sum(len(r.get("results",[])) for r in json.load(open(sys.argv[1]))["runs"]))' "$(dirname "$LAST_SUMMARY")/out/fs.sarif" 2>/dev/null || echo 0)"
+json_n="$(sed -n 's/^Total findings counted: \*\*\([0-9]*\)\*\*$/\1/p' "$LAST_SUMMARY")"
+if [ -n "$json_n" ] && [ "$json_n" -gt 0 ] && [ "$sarif_n" = "$json_n" ]; then echo "ok   trivy SARIF keeps the workflow's severity ($sarif_n = $json_n)"; else echo "FAIL trivy SARIF has $sarif_n results, summary counted ${json_n:-none}"; fail=1; fi
 run_case "trivy refuses an invalid severity" 2 "$work/trivy-step.sh" "$work/t-bad" SEVERITY=SEVERE IMAGE_REF= GHCR_AUTH=false GH_ACTOR= JOB_TOKEN= BLOCKING=false
 
 if [ "$fail" -ne 0 ]; then echo "SOME TESTS FAILED"; exit 1; fi
