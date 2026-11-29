@@ -92,6 +92,13 @@ for a in "\$@"; do [ "\$a" = sarif ] && { echo "simulated SARIF failure" >&2; ex
 exec "$real_zizmor" "\$@"
 EOF2
 chmod +x "$work/shim/zizmor"
+# A zizmor that fails every pass (tool error for JSON and SARIF alike).
+mkdir -p "$work/shim2"
+cat > "$work/shim2/zizmor" <<'EOF2'
+#!/usr/bin/env bash
+echo '{"partial":' ; echo "simulated tool error" >&2; exit 3
+EOF2
+chmod +x "$work/shim2/zizmor"
 cat > "$work/t-bad/Dockerfile" <<'EOF'
 FROM alpine:3.10
 RUN apk add --no-cache curl
@@ -122,8 +129,11 @@ run_case "zizmor blocking fails with findings" 1 "$work/zizmor-step.sh" "$work/z
 run_case "zizmor blocking passes on a clean workflow" 0 "$work/zizmor-step.sh" "$work/z-clean" "${Z[@]}" BLOCKING=true
 run_case "zizmor refuses an invalid min-severity" 2 "$work/zizmor-step.sh" "$work/z-bad" MIN_SEVERITY=severe GH_TOKEN= BLOCKING=false
 run_case "zizmor fails when the SARIF pass fails" 3 "$work/zizmor-step.sh" "$work/z-bad" "${Z[@]}" BLOCKING=false PATH="$work/shim:$PATH"
+if [ -e "$(dirname "$LAST_SUMMARY")/out/zizmor.sarif" ]; then echo "FAIL zizmor left a partial SARIF file after a failed SARIF pass"; fail=1; else echo "ok   zizmor removed the partial SARIF file"; fi
 run_case "zizmor with a repository json.py" 0 "$work/zizmor-step.sh" "$work/z-shadow" "${Z[@]}" BLOCKING=false SHADOW_MARKER="$work/z-shadow.marker"
 check_shadow "zizmor" "$work/z-shadow.marker"
+run_case "zizmor fails when both passes fail" 3 "$work/zizmor-step.sh" "$work/z-bad" "${Z[@]}" BLOCKING=false PATH="$work/shim2:$PATH"
+if [ -e "$(dirname "$LAST_SUMMARY")/out/zizmor.sarif" ]; then echo "FAIL zizmor left a partial SARIF file after both passes failed"; fail=1; else echo "ok   zizmor removed the partial SARIF file (both passes failed)"; fi
 run_case "zizmor passes with nothing to scan" 0 "$work/zizmor-step.sh" "$work/z-none" "${Z[@]}" BLOCKING=true
 
 # --- trivy ----------------------------------------------------------------
@@ -139,6 +149,31 @@ if [ -n "$json_n" ] && [ "$json_n" -gt 0 ] && [ "$sarif_n" = "$json_n" ]; then e
 run_case "trivy with a repository json.py" 0 "$work/trivy-step.sh" "$work/t-shadow" "${T[@]}" BLOCKING=false SHADOW_MARKER="$work/t-shadow.marker"
 check_shadow "trivy" "$work/t-shadow.marker"
 run_case "trivy refuses an invalid severity" 2 "$work/trivy-step.sh" "$work/t-bad" SEVERITY=SEVERE IMAGE_REF= GHCR_AUTH=false GH_ACTOR= JOB_TOKEN= BLOCKING=false
+
+# --- report-only must survive tool errors (workflow structure) -------------
+# continue-on-error is a workflow-level setting the step scripts cannot show,
+# so check the structure: install and scan steps are non-fatal unless
+# blocking, the scan is skipped when install failed, and a report-only step
+# announces an incomplete scan.
+for wf in "$ZIZMOR_WF" "$TRIVY_WF"; do
+  if python3 - "$wf" <<'PY'
+import sys, yaml
+d = yaml.safe_load(open(sys.argv[1]))
+steps = next(iter(d["jobs"].values()))["steps"]
+by = {s.get("id"): s for s in steps if s.get("id")}
+ok = True
+for sid in ("install", "scan"):
+    if by.get(sid, {}).get("continue-on-error") != "${{ !inputs.blocking }}":
+        print("  %s: step %s is not non-fatal in report-only mode" % (sys.argv[1], sid)); ok = False
+if by.get("scan", {}).get("if") != "steps.install.outcome == 'success'":
+    print("  %s: scan step does not skip after a failed install" % sys.argv[1]); ok = False
+rep = [s for s in steps if s.get("name", "").startswith("Report an incomplete scan")]
+if not rep or "!inputs.blocking" not in str(rep[0].get("if", "")) or "failure" not in str(rep[0].get("if", "")):
+    print("  %s: no report-only incomplete-scan notice" % sys.argv[1]); ok = False
+sys.exit(0 if ok else 1)
+PY
+  then echo "ok   $(basename "$wf"): tool errors are non-fatal in report-only mode"; else echo "FAIL $(basename "$wf"): tool errors could fail a report-only run"; fail=1; fi
+done
 
 if [ "$fail" -ne 0 ]; then echo "SOME TESTS FAILED"; exit 1; fi
 echo "all tests passed"
