@@ -107,3 +107,94 @@ it on every change to the workflow or the test.
 ## Licence
 
 MIT. See `LICENSE`.
+
+## Workflow security scan (zizmor) and vulnerability / IaC scan (Trivy)
+
+`.github/workflows/zizmor-reusable.yml` scans a repository's GitHub Actions
+workflows with [zizmor](https://github.com/zizmorcore/zizmor) (MIT): template
+injection, unpinned actions, excessive permissions, credential persistence,
+dangerous triggers and so on.
+
+`.github/workflows/trivy-reusable.yml` scans a repository with
+[Trivy](https://github.com/aquasecurity/trivy) (Apache-2.0): dependency
+vulnerabilities from lock files and manifests, and misconfiguration in
+Dockerfiles, Kubernetes manifests, Helm charts and Terraform. It can also scan
+a built image (`image-ref`). Secret scanning stays with the gitleaks workflow.
+
+Both binaries are pinned by version and SHA-256, and both workflows use only a
+read-only token and no repository secret.
+
+### Report-only first
+
+Both start **report-only**: findings go to the job summary and a report
+artifact (`zizmor-report`, `trivy-report`; JSON and SARIF, kept 30 days), and
+the job passes. Fix or triage the findings, then switch a repository to
+blocking.
+
+### Calling them
+
+Same file for private and public repositories:
+
+```yaml
+name: Security scans (zizmor, Trivy)
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  zizmor:
+    uses: nocrusltd/shared-workflows/.github/workflows/zizmor-reusable.yml@<full commit SHA on main>
+  trivy:
+    uses: nocrusltd/shared-workflows/.github/workflows/trivy-reusable.yml@<full commit SHA on main>
+```
+
+`pull_request` is enough here: both tools only read files and need no secret.
+Set `push.branches` to the repository's default branch.
+
+Inputs (all optional):
+
+| Workflow | Input | Default | Meaning |
+|---|---|---|---|
+| both | `runs-on` | `ubuntu-latest` | Runner label (Linux x64) |
+| both | `blocking` | `false` | Fail the job on findings at or above the threshold |
+| zizmor | `min-severity` | `low` | `informational`, `low`, `medium` or `high` |
+| trivy | `severity` | `HIGH,CRITICAL` | Comma list of Trivy severities counted |
+| trivy | `image-ref` | empty | Also scan this image |
+| trivy | `ghcr-auth` | `false` | Log in to ghcr.io with the job token (caller grants `packages: read`) |
+
+### Making it blocking
+
+1. Get the repository to zero findings at the chosen threshold (or record an
+   accepted exception: zizmor supports inline `# zizmor: ignore[audit]`
+   comments and a `zizmor.yml`; Trivy supports `.trivyignore`).
+2. Set `blocking: true` on the job in a reviewed pull request.
+3. Add the check names (`zizmor / zizmor (workflow security)`,
+   `trivy / trivy (dependencies, IaC, image)`) to the branch rule's required
+   status checks, so a pull request cannot drop the scan unreviewed.
+
+### Code scanning (optional)
+
+GitHub code scanning is free for public repositories; private repositories
+need GitHub Advanced Security. To show results there, add a job to the caller:
+
+```yaml
+  zizmor-sarif:
+    needs: zizmor
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read          # needed by upload-sarif in private repositories
+      security-events: write
+    steps:
+      - uses: actions/download-artifact@<full commit SHA>
+        with:
+          name: zizmor-report
+      - uses: github/codeql-action/upload-sarif@<full commit SHA>
+        with:
+          sarif_file: zizmor.sarif
+          category: zizmor
+```
+
+The shared workflows themselves never ask for more than read access.
