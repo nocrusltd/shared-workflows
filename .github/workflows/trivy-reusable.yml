@@ -121,7 +121,7 @@ jobs:
             trivy convert "${conv[@]}" --output "$OUT_DIR/image.sarif" "$OUT_DIR/image.json"
             unset TRIVY_USERNAME TRIVY_PASSWORD
           fi
-          n="$(python3 - "$OUT_DIR" <<'PY'
+          n="$(python3 -I - "$OUT_DIR" <<'PY'
           import json, os, sys, collections
           out = sys.argv[1]
           summary = open(os.environ["GITHUB_STEP_SUMMARY"], "a")

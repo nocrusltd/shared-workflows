@@ -98,6 +98,21 @@ RUN apk add --no-cache curl
 EOF
 echo "nothing to scan" > "$work/t-clean/README.txt"
 
+# A repository json.py must never be imported by the scan steps' Python.
+shadow() { # dir
+  cat > "$1/json.py" <<'EOF2'
+import os
+open(os.environ["SHADOW_MARKER"], "w").write("imported")
+raise ImportError("repository json.py was imported")
+EOF2
+}
+mkdir -p "$work/z-shadow/.github/workflows" "$work/t-shadow"
+cp "$work/z-bad/.github/workflows/ci.yml" "$work/z-shadow/.github/workflows/ci.yml"; shadow "$work/z-shadow"
+cp "$work/t-bad/Dockerfile" "$work/t-shadow/Dockerfile"; shadow "$work/t-shadow"
+check_shadow() { # name marker
+  if [ -e "$2" ]; then echo "FAIL $1: a repository json.py was imported"; fail=1; else echo "ok   $1: repository json.py not imported"; fi
+}
+
 # --- zizmor ---------------------------------------------------------------
 Z=(MIN_SEVERITY=low GH_TOKEN=)
 run_case "zizmor report-only passes with findings" 0 "$work/zizmor-step.sh" "$work/z-bad" "${Z[@]}" BLOCKING=false
@@ -107,6 +122,8 @@ run_case "zizmor blocking fails with findings" 1 "$work/zizmor-step.sh" "$work/z
 run_case "zizmor blocking passes on a clean workflow" 0 "$work/zizmor-step.sh" "$work/z-clean" "${Z[@]}" BLOCKING=true
 run_case "zizmor refuses an invalid min-severity" 2 "$work/zizmor-step.sh" "$work/z-bad" MIN_SEVERITY=severe GH_TOKEN= BLOCKING=false
 run_case "zizmor fails when the SARIF pass fails" 3 "$work/zizmor-step.sh" "$work/z-bad" "${Z[@]}" BLOCKING=false PATH="$work/shim:$PATH"
+run_case "zizmor with a repository json.py" 0 "$work/zizmor-step.sh" "$work/z-shadow" "${Z[@]}" BLOCKING=false SHADOW_MARKER="$work/z-shadow.marker"
+check_shadow "zizmor" "$work/z-shadow.marker"
 run_case "zizmor passes with nothing to scan" 0 "$work/zizmor-step.sh" "$work/z-none" "${Z[@]}" BLOCKING=true
 
 # --- trivy ----------------------------------------------------------------
@@ -119,6 +136,8 @@ run_case "trivy ignores a repository trivy.yaml (report-only still passes)" 0 "$
 sarif_n="$(python3 -c 'import json,sys;print(sum(len(r.get("results",[])) for r in json.load(open(sys.argv[1]))["runs"]))' "$(dirname "$LAST_SUMMARY")/out/fs.sarif" 2>/dev/null || echo 0)"
 json_n="$(sed -n 's/^Total findings counted: \*\*\([0-9]*\)\*\*$/\1/p' "$LAST_SUMMARY")"
 if [ -n "$json_n" ] && [ "$json_n" -gt 0 ] && [ "$sarif_n" = "$json_n" ]; then echo "ok   trivy SARIF keeps the workflow's severity ($sarif_n = $json_n)"; else echo "FAIL trivy SARIF has $sarif_n results, summary counted ${json_n:-none}"; fail=1; fi
+run_case "trivy with a repository json.py" 0 "$work/trivy-step.sh" "$work/t-shadow" "${T[@]}" BLOCKING=false SHADOW_MARKER="$work/t-shadow.marker"
+check_shadow "trivy" "$work/t-shadow.marker"
 run_case "trivy refuses an invalid severity" 2 "$work/trivy-step.sh" "$work/t-bad" SEVERITY=SEVERE IMAGE_REF= GHCR_AUTH=false GH_ACTOR= JOB_TOKEN= BLOCKING=false
 
 if [ "$fail" -ne 0 ]; then echo "SOME TESTS FAILED"; exit 1; fi
