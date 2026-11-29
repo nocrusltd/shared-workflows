@@ -92,6 +92,13 @@ for a in "\$@"; do [ "\$a" = sarif ] && { echo "simulated SARIF failure" >&2; ex
 exec "$real_zizmor" "\$@"
 EOF2
 chmod +x "$work/shim/zizmor"
+# A zizmor that fails every pass (tool error for JSON and SARIF alike).
+mkdir -p "$work/shim2"
+cat > "$work/shim2/zizmor" <<'EOF2'
+#!/usr/bin/env bash
+echo '{"partial":' ; echo "simulated tool error" >&2; exit 3
+EOF2
+chmod +x "$work/shim2/zizmor"
 cat > "$work/t-bad/Dockerfile" <<'EOF'
 FROM alpine:3.10
 RUN apk add --no-cache curl
@@ -125,6 +132,8 @@ run_case "zizmor fails when the SARIF pass fails" 3 "$work/zizmor-step.sh" "$wor
 if [ -e "$(dirname "$LAST_SUMMARY")/out/zizmor.sarif" ]; then echo "FAIL zizmor left a partial SARIF file after a failed SARIF pass"; fail=1; else echo "ok   zizmor removed the partial SARIF file"; fi
 run_case "zizmor with a repository json.py" 0 "$work/zizmor-step.sh" "$work/z-shadow" "${Z[@]}" BLOCKING=false SHADOW_MARKER="$work/z-shadow.marker"
 check_shadow "zizmor" "$work/z-shadow.marker"
+run_case "zizmor fails when both passes fail" 3 "$work/zizmor-step.sh" "$work/z-bad" "${Z[@]}" BLOCKING=false PATH="$work/shim2:$PATH"
+if [ -e "$(dirname "$LAST_SUMMARY")/out/zizmor.sarif" ]; then echo "FAIL zizmor left a partial SARIF file after both passes failed"; fail=1; else echo "ok   zizmor removed the partial SARIF file (both passes failed)"; fi
 run_case "zizmor passes with nothing to scan" 0 "$work/zizmor-step.sh" "$work/z-none" "${Z[@]}" BLOCKING=true
 
 # --- trivy ----------------------------------------------------------------
