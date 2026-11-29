@@ -1,0 +1,56 @@
+name: Shared security-scan workflow tests
+
+# Runs the zizmor and Trivy workflows' real scan steps against throwaway
+# fixtures (scripts/test-security-scans.sh): report-only passes with findings,
+# blocking fails with findings and passes when clean, bad inputs are refused.
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/zizmor-reusable.yml
+      - .github/workflows/trivy-reusable.yml
+      - .github/workflows/security-scans-shared-test.yml
+      - scripts/test-security-scans.sh
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/zizmor-reusable.yml
+      - .github/workflows/trivy-reusable.yml
+      - .github/workflows/security-scans-shared-test.yml
+      - scripts/test-security-scans.sh
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: shared security-scan workflow tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the zizmor and Trivy versions the shared workflows pin (checksums verified)
+        run: |
+          set -euo pipefail
+          python3 -c 'import yaml' 2>/dev/null || { sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3-yaml; }
+          mkdir -p "$RUNNER_TEMP/bin"
+          # Run each workflow's own install step, so the test uses exactly the
+          # binary and checksum that workflow pins.
+          for wf in zizmor trivy; do
+            python3 - ".github/workflows/${wf}-reusable.yml" > "$RUNNER_TEMP/install-${wf}.sh" <<'PY'
+          import sys, yaml
+          d = yaml.safe_load(open(sys.argv[1]))
+          job = next(iter(d["jobs"].values()))
+          s = [x for x in job["steps"] if x.get("name", "").startswith("Install")][0]
+          for k, v in s.get("env", {}).items():
+              print("export %s=%s" % (k, v))
+          print(s["run"])
+          PY
+            bash "$RUNNER_TEMP/install-${wf}.sh"
+          done
+      - name: Run the tests
+        run: |
+          export PATH="$RUNNER_TEMP/bin:$PATH"
+          bash scripts/test-security-scans.sh

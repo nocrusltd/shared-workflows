@@ -1,0 +1,144 @@
+name: Workflow security scan (zizmor, shared)
+
+# Scans the calling repository's GitHub Actions workflows for security
+# problems (template injection, unpinned actions, excessive permissions,
+# credential persistence, dangerous triggers and so on) with the open-source
+# zizmor binary (MIT), pinned by version and SHA-256.
+#
+# REPORT-ONLY by default: findings are written to the job summary and an
+# artifact, and the job passes. Set `blocking: true` to fail the job on
+# findings at or above `min-severity`.
+#
+# How a repository uses it (.github/workflows/security-scans.yml in the caller):
+#
+#   on:
+#     pull_request:
+#     push:
+#       branches: [main]
+#   permissions:
+#     contents: read
+#   jobs:
+#     zizmor:
+#       uses: nocrusltd/shared-workflows/.github/workflows/zizmor-reusable.yml@<full commit SHA on main>
+#
+# pull_request (not pull_request_target): the scan only reads files, never
+# runs them, and needs no secrets. While it is report-only, a pull request
+# that edits its own caller gains nothing. Before switching to blocking, add
+# the check to the branch rule so a pull request cannot drop it unreviewed.
+#
+# A SARIF file is kept in the `zizmor-report` artifact. To show findings in
+# GitHub code scanning (free for public repositories; private ones need
+# GitHub Advanced Security), add a job in the CALLER that downloads the
+# artifact and uploads the SARIF with `security-events: write` (README). This
+# workflow itself never asks for more than read access.
+#
+# Uses the read-only GITHUB_TOKEN so zizmor can run its online audits (for
+# example known-vulnerable actions and impostor commits). No repository secret
+# is used.
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: Runner label (Linux x64).
+        type: string
+        default: ubuntu-latest
+      blocking:
+        description: Fail the job when findings at or above min-severity exist.
+        type: boolean
+        default: false
+      min-severity:
+        description: Lowest severity counted (informational, low, medium, high).
+        type: string
+        default: low
+
+permissions:
+  contents: read
+
+jobs:
+  zizmor:
+    name: zizmor (workflow security)
+    runs-on: ${{ inputs.runs-on }}
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install zizmor (checksum verified)
+        shell: bash
+        env:
+          ZIZMOR_VERSION: 1.31.1
+          ZIZMOR_SHA256: d185f726bdaf92df78273217dfdd24ebcd6b0ef48cf3ce776ff5762b6e138c99
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          curl -fsSL --retry 3 -o "$tmp/zizmor.tar.gz" \
+            "https://github.com/zizmorcore/zizmor/releases/download/v${ZIZMOR_VERSION}/zizmor-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${ZIZMOR_SHA256}  $tmp/zizmor.tar.gz" | sha256sum --check --strict -
+          tar -xzf "$tmp/zizmor.tar.gz" -C "$tmp" zizmor
+          mkdir -p "$RUNNER_TEMP/bin"
+          install -m 0755 "$tmp/zizmor" "$RUNNER_TEMP/bin/zizmor"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Scan workflows
+        id: scan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BLOCKING: ${{ inputs.blocking }}
+          MIN_SEVERITY: ${{ inputs.min-severity }}
+          OUT_DIR: ${{ runner.temp }}/zizmor-out
+        run: |
+          set -euo pipefail
+          case "$MIN_SEVERITY" in informational|low|medium|high) ;; *) echo "::error::min-severity must be informational, low, medium or high"; exit 2;; esac
+          mkdir -p "$OUT_DIR"
+          # With no token, run only the offline audits (zizmor refuses an
+          # empty token).
+          if [ -z "${GH_TOKEN:-}" ]; then unset GH_TOKEN; export ZIZMOR_OFFLINE=true; fi
+          if [ ! -d .github/workflows ] && [ ! -f action.yml ] && [ ! -f action.yaml ]; then
+            echo "No workflows or action definition to scan." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo '[]' > "$OUT_DIR/zizmor.json"; echo "count=0" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          # zizmor exits non-zero when it finds something; capture the code
+          # and decide below, so report-only mode always passes.
+          set +e
+          zizmor --format json --min-severity "$MIN_SEVERITY" --no-progress . > "$OUT_DIR/zizmor.json" 2> "$OUT_DIR/zizmor.log"
+          rc=$?
+          zizmor --format sarif --min-severity "$MIN_SEVERITY" --no-progress . > "$OUT_DIR/zizmor.sarif" 2>/dev/null
+          set -e
+          # 0 = clean; 10-14 = findings by highest severity; anything else = tool error.
+          if [ "$rc" -ne 0 ] && { [ "$rc" -lt 10 ] || [ "$rc" -gt 14 ]; }; then
+            echo "::error::zizmor failed (exit $rc)"; tail -n 20 "$OUT_DIR/zizmor.log"; exit "$rc"
+          fi
+          python3 - "$OUT_DIR/zizmor.json" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, sys, collections
+          data = [f for f in json.load(open(sys.argv[1])) if not f.get("ignored")]
+          sev = collections.Counter(f.get("determinations", {}).get("severity", "Unknown") for f in data)
+          ids = collections.Counter(f.get("ident", "?") for f in data)
+          print("## zizmor workflow security scan\n")
+          print(f"Findings: **{len(data)}**\n")
+          if data:
+              print("| Severity | Count |\n|---|---|")
+              for k, v in sev.most_common(): print(f"| {k} | {v} |")
+              print("\n| Audit | Count |\n|---|---|")
+              for k, v in ids.most_common(): print(f"| {k} | {v} |")
+          PY
+          n="$(python3 -c 'import json,sys;print(sum(1 for f in json.load(open(sys.argv[1])) if not f.get("ignored")))' "$OUT_DIR/zizmor.json")"
+          echo "count=$n" >> "$GITHUB_OUTPUT"
+          if [ "$n" -gt 0 ] && [ "$BLOCKING" = "true" ]; then
+            echo "::error::zizmor found $n issue(s) at or above $MIN_SEVERITY (blocking mode)"; exit 1
+          fi
+          [ "$n" -gt 0 ] && echo "::warning::zizmor found $n issue(s) (report-only)"
+          exit 0
+
+      - name: Keep the report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zizmor-report
+          path: ${{ runner.temp }}/zizmor-out/
+          retention-days: 30
+          if-no-files-found: ignore

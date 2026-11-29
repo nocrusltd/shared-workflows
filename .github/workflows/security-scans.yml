@@ -1,0 +1,17 @@
+name: Security scans (zizmor, Trivy)
+
+# Scans this repository with its own shared workflows, report-only.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  zizmor:
+    uses: ./.github/workflows/zizmor-reusable.yml
+  trivy:
+    uses: ./.github/workflows/trivy-reusable.yml

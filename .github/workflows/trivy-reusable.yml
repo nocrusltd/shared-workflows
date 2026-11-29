@@ -1,0 +1,162 @@
+name: Vulnerability and IaC scan (Trivy, shared)
+
+# Scans the calling repository with the open-source Trivy binary (Apache-2.0),
+# pinned by version and SHA-256:
+#   - dependency vulnerabilities from lock files and manifests (scanner: vuln)
+#   - infrastructure-as-code misconfiguration in Dockerfiles, Kubernetes
+#     manifests, Helm charts, Terraform and similar (scanner: misconfig)
+#   - optionally, a built container image (input `image-ref`)
+# Secret scanning is left to the gitleaks workflow and is turned off here.
+#
+# REPORT-ONLY by default: results go to the job summary and the `trivy-report`
+# artifact (JSON and SARIF), and the job passes. Set `blocking: true` to fail
+# on findings at or above `severity`.
+#
+# How a repository uses it (.github/workflows/security-scans.yml in the caller):
+#
+#   on:
+#     pull_request:
+#     push:
+#       branches: [main]
+#   permissions:
+#     contents: read
+#   jobs:
+#     trivy:
+#       uses: nocrusltd/shared-workflows/.github/workflows/trivy-reusable.yml@<full commit SHA on main>
+#
+# Image scan of a private GHCR image: pass `image-ref` and `ghcr-auth: true`,
+# and grant `packages: read` on the calling job. The token is passed to Trivy
+# through its environment, never on the command line.
+#
+# pull_request (not pull_request_target): Trivy only reads files and pulls the
+# vulnerability database; it runs nothing from the repository and needs no
+# secret. Trivy downloads its databases from the public OCI registries on each
+# run.
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: Runner label (Linux x64).
+        type: string
+        default: ubuntu-latest
+      blocking:
+        description: Fail the job on findings at or above the severity threshold.
+        type: boolean
+        default: false
+      severity:
+        description: Severities counted (comma list of UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL).
+        type: string
+        default: HIGH,CRITICAL
+      image-ref:
+        description: Optional container image to scan as well (for example ghcr.io/org/app:tag).
+        type: string
+        default: ""
+      ghcr-auth:
+        description: Log Trivy in to ghcr.io with the job token (caller must grant packages read).
+        type: boolean
+        default: false
+
+# No permissions block here on purpose: the job token gets exactly what the
+# CALLER grants (normally `contents: read`; add `packages: read` only for a
+# private GHCR image scan). Declaring `packages: read` here would make every
+# caller that grants only `contents: read` fail to start.
+
+jobs:
+  trivy:
+    name: trivy (dependencies, IaC, image)
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Trivy (checksum verified)
+        shell: bash
+        env:
+          TRIVY_VERSION: 0.76.1
+          TRIVY_SHA256: c7cbe3137fb8a48a17574bede3dd6beb16742d1e9772929940fc90082c39d9c0
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          curl -fsSL --retry 3 -o "$tmp/trivy.tar.gz" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_SHA256}  $tmp/trivy.tar.gz" | sha256sum --check --strict -
+          tar -xzf "$tmp/trivy.tar.gz" -C "$tmp" trivy
+          mkdir -p "$RUNNER_TEMP/bin"
+          install -m 0755 "$tmp/trivy" "$RUNNER_TEMP/bin/trivy"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Scan repository and image
+        shell: bash
+        env:
+          BLOCKING: ${{ inputs.blocking }}
+          SEVERITY: ${{ inputs.severity }}
+          IMAGE_REF: ${{ inputs.image-ref }}
+          GHCR_AUTH: ${{ inputs.ghcr-auth }}
+          GH_ACTOR: ${{ github.actor }}
+          JOB_TOKEN: ${{ github.token }}
+          OUT_DIR: ${{ runner.temp }}/trivy-out
+          TRIVY_CACHE_DIR: ${{ runner.temp }}/trivy-cache
+          TRIVY_DISABLE_VEX_NOTICE: "true"
+        run: |
+          set -euo pipefail
+          echo "$SEVERITY" | grep -Eq '^(UNKNOWN|LOW|MEDIUM|HIGH|CRITICAL)(,(UNKNOWN|LOW|MEDIUM|HIGH|CRITICAL))*$' \
+            || { echo "::error::severity must be a comma list of UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL"; exit 2; }
+          mkdir -p "$OUT_DIR"
+          common=(--severity "$SEVERITY" --quiet --exit-code 0)
+          trivy fs --scanners vuln,misconfig "${common[@]}" --format json --output "$OUT_DIR/fs.json" .
+          trivy convert --format sarif --output "$OUT_DIR/fs.sarif" "$OUT_DIR/fs.json"
+          if [ -n "$IMAGE_REF" ]; then
+            if [ "$GHCR_AUTH" = "true" ]; then
+              export TRIVY_USERNAME="$GH_ACTOR" TRIVY_PASSWORD="$JOB_TOKEN"
+            fi
+            trivy image --scanners vuln "${common[@]}" --format json --output "$OUT_DIR/image.json" "$IMAGE_REF"
+            trivy convert --format sarif --output "$OUT_DIR/image.sarif" "$OUT_DIR/image.json"
+            unset TRIVY_USERNAME TRIVY_PASSWORD
+          fi
+          n="$(python3 - "$OUT_DIR" <<'PY'
+          import json, os, sys, collections
+          out = sys.argv[1]
+          summary = open(os.environ["GITHUB_STEP_SUMMARY"], "a")
+          total = 0
+          print("## Trivy scan (severity: %s)\n" % os.environ["SEVERITY"], file=summary)
+          for name in ("fs", "image"):
+              p = os.path.join(out, name + ".json")
+              if not os.path.exists(p):
+                  continue
+              d = json.load(open(p))
+              vuln = collections.Counter(); mis = collections.Counter()
+              for r in d.get("Results") or []:
+                  for v in r.get("Vulnerabilities") or []:
+                      vuln[v.get("Severity", "UNKNOWN")] += 1
+                  for m in r.get("Misconfigurations") or []:
+                      if m.get("Status") == "FAIL":
+                          mis[m.get("Severity", "UNKNOWN")] += 1
+              label = "Repository" if name == "fs" else "Image " + (d.get("ArtifactName") or "")
+              print("### %s\n" % label, file=summary)
+              print("| Severity | Vulnerabilities | Misconfigurations |\n|---|---|---|", file=summary)
+              for s in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"):
+                  if vuln[s] or mis[s]:
+                      print("| %s | %d | %d |" % (s, vuln[s], mis[s]), file=summary)
+              total += sum(vuln.values()) + sum(mis.values())
+              print("", file=summary)
+          print("Total findings counted: **%d**" % total, file=summary)
+          print(total)
+          PY
+          )"
+          if [ "$n" -gt 0 ] && [ "$BLOCKING" = "true" ]; then
+            echo "::error::Trivy found $n finding(s) at $SEVERITY (blocking mode)"; exit 1
+          fi
+          [ "$n" -gt 0 ] && echo "::warning::Trivy found $n finding(s) at $SEVERITY (report-only)"
+          exit 0
+
+      - name: Keep the report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-report
+          path: ${{ runner.temp }}/trivy-out/
+          retention-days: 30
+          if-no-files-found: ignore
