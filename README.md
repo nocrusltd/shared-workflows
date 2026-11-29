@@ -194,12 +194,16 @@ need GitHub Advanced Security. To show results there, add a job to the caller:
       security-events: write
     steps:
       - uses: actions/download-artifact@<full commit SHA>
+        id: report
         # No report when the scan did not complete; that must not fail the run.
         continue-on-error: true
         with:
           name: zizmor-report
       - uses: github/codeql-action/upload-sarif@<full commit SHA>
-        if: hashFiles('zizmor.sarif') != ''
+        # outcome, not conclusion: continue-on-error reports a failed download
+        # as a successful conclusion, and a failed extraction can leave a
+        # partial file.
+        if: steps.report.outcome == 'success' && hashFiles('zizmor.sarif') != ''
         with:
           sarif_file: zizmor.sarif
           category: zizmor
