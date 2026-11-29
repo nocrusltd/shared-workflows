@@ -9,8 +9,10 @@ name: Vulnerability and IaC scan (Trivy, shared)
 # Secret scanning is left to the gitleaks workflow and is turned off here.
 #
 # REPORT-ONLY by default: results go to the job summary and the `trivy-report`
-# artifact (JSON and SARIF), and the job passes. Set `blocking: true` to fail
-# on findings at or above `severity`.
+# artifact (JSON and SARIF), and the job passes. A tool, download or input
+# error also leaves the job passing, with a "scan did not complete" warning in
+# the summary. Set `blocking: true` to fail on findings at or above `severity`
+# (and on tool errors).
 #
 # How a repository uses it (.github/workflows/security-scans.yml in the caller):
 #
@@ -73,6 +75,10 @@ jobs:
           persist-credentials: false
 
       - name: Install Trivy (checksum verified)
+        id: install
+        # Report-only: a tool or download error must not fail the build; the
+        # last step reports the scan as incomplete instead. Blocking: it fails.
+        continue-on-error: ${{ !inputs.blocking }}
         shell: bash
         env:
           TRIVY_VERSION: 0.76.1
@@ -89,6 +95,9 @@ jobs:
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
       - name: Scan repository and image
+        id: scan
+        if: steps.install.outcome == 'success'
+        continue-on-error: ${{ !inputs.blocking }}
         shell: bash
         env:
           BLOCKING: ${{ inputs.blocking }}
@@ -156,6 +165,21 @@ jobs:
           fi
           [ "$n" -gt 0 ] && echo "::warning::Trivy found $n finding(s) at $SEVERITY (report-only)"
           exit 0
+
+      - name: Report an incomplete scan
+        # Report-only only: in blocking mode a failed step already fails the job.
+        if: always() && !inputs.blocking && (steps.install.outcome == 'failure' || steps.scan.outcome == 'failure')
+        shell: bash
+        env:
+          BLOCKING: ${{ inputs.blocking }}
+          INSTALL: ${{ steps.install.outcome }}
+          SCAN: ${{ steps.scan.outcome }}
+        run: |
+          # In report-only mode findings never fail the scan step, so a failure
+          # here is a tool, download or input error.
+          msg="Trivy scan did not complete (install: $INSTALL, scan: $SCAN). No result for this run."
+          printf '\n> **%s**\n' "$msg" >> "$GITHUB_STEP_SUMMARY"
+          echo "::warning::$msg"
 
       - name: Keep the report
         if: always()

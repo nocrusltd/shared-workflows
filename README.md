@@ -128,7 +128,10 @@ read-only token and no repository secret.
 
 Both start **report-only**: findings go to the job summary and a report
 artifact (`zizmor-report`, `trivy-report`; JSON and SARIF, kept 30 days), and
-the job passes. Fix or triage the findings, then switch a repository to
+the job passes. A tool or download error (for example a failed vulnerability
+database download) also leaves the job passing, with a "scan did not
+complete" warning in the summary, so a report-only scan never fails a build.
+In blocking mode both findings and tool errors fail the job. Fix or triage the findings, then switch a repository to
 blocking.
 
 ### Calling them
@@ -139,6 +142,8 @@ Same file for private and public repositories:
 name: Security scans (zizmor, Trivy)
 on:
   pull_request:
+    # 'edited' too: changing a pull request's base branch is an 'edited' event
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
 permissions:

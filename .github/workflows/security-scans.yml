@@ -4,6 +4,8 @@ name: Security scans (zizmor, Trivy)
 
 on:
   pull_request:
+    # 'edited' too: changing a pull request's base branch is an 'edited' event
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
 

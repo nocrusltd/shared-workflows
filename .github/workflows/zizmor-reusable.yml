@@ -6,8 +6,10 @@ name: Workflow security scan (zizmor, shared)
 # zizmor binary (MIT), pinned by version and SHA-256.
 #
 # REPORT-ONLY by default: findings are written to the job summary and an
-# artifact, and the job passes. Set `blocking: true` to fail the job on
-# findings at or above `min-severity`.
+# artifact, and the job passes. A tool, download or input error also leaves
+# the job passing, with a "scan did not complete" warning in the summary, so a
+# report-only scan never fails the build. Set `blocking: true` to fail the job
+# on findings at or above `min-severity` (and on tool errors).
 #
 # How a repository uses it (.github/workflows/security-scans.yml in the caller):
 #
@@ -68,6 +70,10 @@ jobs:
           persist-credentials: false
 
       - name: Install zizmor (checksum verified)
+        id: install
+        # Report-only: a tool or download error must not fail the build; the
+        # last step reports the scan as incomplete instead. Blocking: it fails.
+        continue-on-error: ${{ !inputs.blocking }}
         shell: bash
         env:
           ZIZMOR_VERSION: 1.31.1
@@ -85,6 +91,8 @@ jobs:
 
       - name: Scan workflows
         id: scan
+        if: steps.install.outcome == 'success'
+        continue-on-error: ${{ !inputs.blocking }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -139,6 +147,21 @@ jobs:
           fi
           [ "$n" -gt 0 ] && echo "::warning::zizmor found $n issue(s) (report-only)"
           exit 0
+
+      - name: Report an incomplete scan
+        # Report-only only: in blocking mode a failed step already fails the job.
+        if: always() && !inputs.blocking && (steps.install.outcome == 'failure' || steps.scan.outcome == 'failure')
+        shell: bash
+        env:
+          BLOCKING: ${{ inputs.blocking }}
+          INSTALL: ${{ steps.install.outcome }}
+          SCAN: ${{ steps.scan.outcome }}
+        run: |
+          # In report-only mode findings never fail the scan step, so a failure
+          # here is a tool, download or input error.
+          msg="zizmor scan did not complete (install: $INSTALL, scan: $SCAN). No result for this run."
+          printf '\n> **%s**\n' "$msg" >> "$GITHUB_STEP_SUMMARY"
+          echo "::warning::$msg"
 
       - name: Keep the report
         if: always()

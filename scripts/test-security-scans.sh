@@ -140,5 +140,30 @@ run_case "trivy with a repository json.py" 0 "$work/trivy-step.sh" "$work/t-shad
 check_shadow "trivy" "$work/t-shadow.marker"
 run_case "trivy refuses an invalid severity" 2 "$work/trivy-step.sh" "$work/t-bad" SEVERITY=SEVERE IMAGE_REF= GHCR_AUTH=false GH_ACTOR= JOB_TOKEN= BLOCKING=false
 
+# --- report-only must survive tool errors (workflow structure) -------------
+# continue-on-error is a workflow-level setting the step scripts cannot show,
+# so check the structure: install and scan steps are non-fatal unless
+# blocking, the scan is skipped when install failed, and a report-only step
+# announces an incomplete scan.
+for wf in "$ZIZMOR_WF" "$TRIVY_WF"; do
+  if python3 - "$wf" <<'PY'
+import sys, yaml
+d = yaml.safe_load(open(sys.argv[1]))
+steps = next(iter(d["jobs"].values()))["steps"]
+by = {s.get("id"): s for s in steps if s.get("id")}
+ok = True
+for sid in ("install", "scan"):
+    if by.get(sid, {}).get("continue-on-error") != "${{ !inputs.blocking }}":
+        print("  %s: step %s is not non-fatal in report-only mode" % (sys.argv[1], sid)); ok = False
+if by.get("scan", {}).get("if") != "steps.install.outcome == 'success'":
+    print("  %s: scan step does not skip after a failed install" % sys.argv[1]); ok = False
+rep = [s for s in steps if s.get("name", "").startswith("Report an incomplete scan")]
+if not rep or "!inputs.blocking" not in str(rep[0].get("if", "")) or "failure" not in str(rep[0].get("if", "")):
+    print("  %s: no report-only incomplete-scan notice" % sys.argv[1]); ok = False
+sys.exit(0 if ok else 1)
+PY
+  then echo "ok   $(basename "$wf"): tool errors are non-fatal in report-only mode"; else echo "FAIL $(basename "$wf"): tool errors could fail a report-only run"; fail=1; fi
+done
+
 if [ "$fail" -ne 0 ]; then echo "SOME TESTS FAILED"; exit 1; fi
 echo "all tests passed"
