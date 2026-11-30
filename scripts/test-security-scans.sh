@@ -134,6 +134,14 @@ run_case "zizmor with a repository json.py" 0 "$work/zizmor-step.sh" "$work/z-sh
 check_shadow "zizmor" "$work/z-shadow.marker"
 run_case "zizmor fails when both passes fail" 3 "$work/zizmor-step.sh" "$work/z-bad" "${Z[@]}" BLOCKING=false PATH="$work/shim2:$PATH"
 if [ -e "$(dirname "$LAST_SUMMARY")/out/zizmor.sarif" ]; then echo "FAIL zizmor left a partial SARIF file after both passes failed"; fail=1; else echo "ok   zizmor removed the partial SARIF file (both passes failed)"; fi
+mkdir -p "$work/z-badyaml/.github/workflows"
+cp "$work/z-clean/.github/workflows/ci.yml" "$work/z-badyaml/.github/workflows/ci.yml"
+printf 'on: [push\njobs: : :\n' > "$work/z-badyaml/.github/workflows/broken.yml"
+# CI=true: zizmor colours its log under CI even when stderr is redirected,
+# which must not hide the skipped-input warning.
+run_case "zizmor report-only passes with an unparseable workflow" 0 "$work/zizmor-step.sh" "$work/z-badyaml" "${Z[@]}" BLOCKING=false CI=true
+grep -q 'Incomplete scan: 1 input file' "$LAST_SUMMARY" && echo "ok   zizmor reports the skipped input as an incomplete scan" || { echo "FAIL zizmor did not report the skipped input"; fail=1; }
+run_case "zizmor blocking fails on an unparseable workflow" 1 "$work/zizmor-step.sh" "$work/z-badyaml" "${Z[@]}" BLOCKING=true
 run_case "zizmor passes with nothing to scan" 0 "$work/zizmor-step.sh" "$work/z-none" "${Z[@]}" BLOCKING=true
 
 # --- trivy ----------------------------------------------------------------
@@ -162,6 +170,9 @@ d = yaml.safe_load(open(sys.argv[1]))
 steps = next(iter(d["jobs"].values()))["steps"]
 by = {s.get("id"): s for s in steps if s.get("id")}
 ok = True
+up = [s for s in steps if s.get("name", "").startswith("Keep the report")]
+if not up or up[0].get("continue-on-error") != "${{ !inputs.blocking }}":
+    print("  %s: report upload is not non-fatal in report-only mode" % sys.argv[1]); ok = False
 for sid in ("install", "scan"):
     if by.get(sid, {}).get("continue-on-error") != "${{ !inputs.blocking }}":
         print("  %s: step %s is not non-fatal in report-only mode" % (sys.argv[1], sid)); ok = False
