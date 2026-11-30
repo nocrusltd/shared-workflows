@@ -137,7 +137,9 @@ if [ -e "$(dirname "$LAST_SUMMARY")/out/zizmor.sarif" ]; then echo "FAIL zizmor 
 mkdir -p "$work/z-badyaml/.github/workflows"
 cp "$work/z-clean/.github/workflows/ci.yml" "$work/z-badyaml/.github/workflows/ci.yml"
 printf 'on: [push\njobs: : :\n' > "$work/z-badyaml/.github/workflows/broken.yml"
-run_case "zizmor report-only passes with an unparseable workflow" 0 "$work/zizmor-step.sh" "$work/z-badyaml" "${Z[@]}" BLOCKING=false
+# CI=true: zizmor colours its log under CI even when stderr is redirected,
+# which must not hide the skipped-input warning.
+run_case "zizmor report-only passes with an unparseable workflow" 0 "$work/zizmor-step.sh" "$work/z-badyaml" "${Z[@]}" BLOCKING=false CI=true
 grep -q 'Incomplete scan: 1 input file' "$LAST_SUMMARY" && echo "ok   zizmor reports the skipped input as an incomplete scan" || { echo "FAIL zizmor did not report the skipped input"; fail=1; }
 run_case "zizmor blocking fails on an unparseable workflow" 1 "$work/zizmor-step.sh" "$work/z-badyaml" "${Z[@]}" BLOCKING=true
 run_case "zizmor passes with nothing to scan" 0 "$work/zizmor-step.sh" "$work/z-none" "${Z[@]}" BLOCKING=true

@@ -118,9 +118,9 @@ jobs:
           # zizmor exits non-zero when it finds something; capture the code
           # and decide below, so report-only mode always passes.
           set +e
-          zizmor "${strict[@]}" --format json --min-severity "$MIN_SEVERITY" --no-progress . > "$OUT_DIR/zizmor.json" 2> "$OUT_DIR/zizmor.log"
+          zizmor "${strict[@]}" --color never --format json --min-severity "$MIN_SEVERITY" --no-progress . > "$OUT_DIR/zizmor.json" 2> "$OUT_DIR/zizmor.log"
           rc=$?
-          zizmor "${strict[@]}" --format sarif --min-severity "$MIN_SEVERITY" --no-progress . > "$OUT_DIR/zizmor.sarif" 2> "$OUT_DIR/zizmor-sarif.log"
+          zizmor "${strict[@]}" --color never --format sarif --min-severity "$MIN_SEVERITY" --no-progress . > "$OUT_DIR/zizmor.sarif" 2> "$OUT_DIR/zizmor-sarif.log"
           src=$?
           set -e
           # Never leave an empty or partial SARIF file in the artifact, whichever
