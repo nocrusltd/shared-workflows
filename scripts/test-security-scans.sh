@@ -9,10 +9,11 @@
 #   - an invalid threshold input is refused,
 #   - zizmor passes when there is nothing to scan,
 #   - with a Trivy server: the repository scan uses it and the client downloads
-#     no vulnerability database; with the server unreachable, reporting a stale
-#     or no database, or failing the scan, the job produces the same findings
-#     standalone; a URL that is not exactly http(s)://host[:port] is refused
-#     without being printed.
+#     no vulnerability database; with the server unreachable, reporting a
+#     stale, future-dated or no database, or failing the scan, the job produces
+#     the same findings standalone; a URL that is not exactly https://host[:port]
+#     (or http to this host or a Kubernetes service name) is refused without
+#     being printed.
 # Needs zizmor, trivy and curl on PATH (the test workflow installs the pinned,
 # checksum-verified versions) and python3 with PyYAML.
 set -euo pipefail
@@ -237,6 +238,17 @@ refused() { # name value
 refused "a trivy-server URL with credentials and a path" 'http://user:hunter2@127.0.0.1:1/x'
 refused "a multi-line trivy-server value whose first line is valid" $'http://127.0.0.1:1\nhttp://user:hunter2@127.0.0.1:1/x'
 refused "a trivy-server URL with a trailing newline" $'http://127.0.0.1:1\n'
+# Plain http is for this host or a Kubernetes service name. .example and
+# .invalid never resolve, so no request leaves the machine if the check is lost.
+refused "a plain-http trivy-server URL to another host" 'http://server.example:4954'
+refused "a plain-http URL that only starts like a service name" 'http://x.svc.example:4954'
+accepted() { # name value: the value passes the check (nothing answers, so the scan runs standalone)
+  run_case "trivy accepts $1" 0 "$work/trivy-step.sh" "$work/t-vuln" "${T[@]}" BLOCKING=false SERVER_URL="$2"
+  grep -q 'did not answer' "$(last_log)" && echo "ok   trivy tried $1" || { echo "FAIL trivy did not try $1"; fail=1; }
+}
+accepted "an https trivy-server URL" 'https://server.invalid:4954'
+accepted "a plain-http Kubernetes service name" 'http://trivy-server.ci.svc:4954'
+accepted "a plain-http cluster-local service name" 'http://trivy-server.ci.svc.cluster.local:4954'
 
 # Nothing listens on port 1.
 run_case "trivy scans standalone when the server is unreachable" 0 "$work/trivy-step.sh" "$work/t-vuln" "${T[@]}" BLOCKING=false SERVER_URL=http://127.0.0.1:1
@@ -285,7 +297,17 @@ not_sent "trivy with a stale server"
 # The limit is on the real age, not on whole hours rounded down: 72 h 30 min
 # is too old, 71 h 30 min is not (that stand-in is sent the scan, fails it,
 # and the job falls back, which is how the test sees it was chosen).
-ago() { python3 -c 'import datetime, sys; print((datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=int(sys.argv[1]))).strftime("%Y-%m-%dT%H:%M:%S.000000000Z"))' "$1"; }
+ago() { # minutes [utc-offset-hours]: that long ago as RFC 3339, in UTC (Z) or at the given offset
+  python3 -c '
+import datetime, sys
+off = int(sys.argv[2]) if len(sys.argv) > 2 else None
+t = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=int(sys.argv[1]))
+if off is None:
+    print(t.strftime("%Y-%m-%dT%H:%M:%S.123456789Z"))
+else:
+    print(t.astimezone(datetime.timezone(datetime.timedelta(hours=off))).strftime("%Y-%m-%dT%H:%M:%S.123456789") + "%+03d:00" % off)
+' "$@"
+}
 stub over "$(ago $((72 * 60 + 30)))"
 run_case "trivy scans standalone when the server's database is 72 h 30 min old" 0 "$work/trivy-step.sh" "$work/t-vuln" "${T[@]}" BLOCKING=false SERVER_URL="http://127.0.0.1:$stub_port"
 standalone_after "trivy with a database 72 h 30 min old" '73 hours old (limit 72)'
@@ -294,9 +316,19 @@ stub under "$(ago $((71 * 60 + 30)))"
 run_case "trivy uses a server whose database is 71 h 30 min old" 0 "$work/trivy-step.sh" "$work/t-vuln" "${T[@]}" BLOCKING=false SERVER_URL="http://127.0.0.1:$stub_port"
 if grep -q '^POST ' "$stub_hits"; then echo "ok   trivy with a database 71 h 30 min old: the scan was sent to the server"; else echo "FAIL trivy with a database 71 h 30 min old: the server was not used"; fail=1; fi
 standalone_after "trivy after the stand-in server failed the scan" 'failed; scanning standalone'
+# The same instant written at +05:00 reads five hours younger if the offset is
+# ignored, which would let it through.
+stub offset "$(ago $((72 * 60 + 30)) 5)"
+run_case "trivy reads the offset of the server's database date" 0 "$work/trivy-step.sh" "$work/t-vuln" "${T[@]}" BLOCKING=false SERVER_URL="http://127.0.0.1:$stub_port"
+standalone_after "trivy with a database 72 h 30 min old, written at +05:00" '73 hours old (limit 72)'
+not_sent "trivy with a database 72 h 30 min old, written at +05:00"
+stub future "$(ago -1440)"
+run_case "trivy scans standalone when the server's database is dated in the future" 0 "$work/trivy-step.sh" "$work/t-vuln" "${T[@]}" BLOCKING=false SERVER_URL="http://127.0.0.1:$stub_port"
+standalone_after "trivy with a future-dated database" 'did not report a usable age'
+not_sent "trivy with a future-dated database"
 stub noage ""
 run_case "trivy scans standalone when the server reports no database age" 0 "$work/trivy-step.sh" "$work/t-vuln" "${T[@]}" BLOCKING=false SERVER_URL="http://127.0.0.1:$stub_port"
-standalone_after "trivy with a server that reports no database age" 'did not report the age'
+standalone_after "trivy with a server that reports no database age" 'did not report a usable age'
 not_sent "trivy with a server that reports no database age"
 
 # A real server on a free local port. It reuses the database the standalone

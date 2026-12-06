@@ -48,13 +48,18 @@ name: Vulnerability and IaC scan (Trivy, shared)
 #     carry SOURCE EXCERPTS: the text of the lines each one points at. Use
 #     only a server you run yourself.
 #   - Over plain http all of that crosses the network unencrypted, and
-#     whoever can alter the traffic can alter the result. Use http only on a
-#     network you control end to end (for example inside one cluster), https
-#     otherwise.
+#     whoever can alter the traffic can alter the result. So the URL must be
+#     https, except for the two cases where the traffic stays on one host or
+#     inside one cluster: localhost / 127.0.0.1, and a Kubernetes service
+#     name (ending .svc or .svc.cluster.local). Anything else over http is
+#     refused.
 #   - The server is used only while it reports a vulnerability database no
-#     more than 72 hours old. A standalone scan always downloads the current
-#     database; a server with a stale one would return fewer findings without
-#     failing, which matters most to a `blocking` caller.
+#     more than 72 hours old (and not dated in the future). A standalone scan
+#     always downloads the current database; a server with a stale one would
+#     return fewer findings without failing, which matters most to a
+#     `blocking` caller. This is the server's own statement: a server that
+#     misreports its database cannot be caught from here, which is one more
+#     reason to use only a server you run.
 #   - The scan never depends on the server. If it does not answer, its
 #     database is too old, or the scan through it fails, the job scans
 #     standalone as before and says so in the log and the summary.
@@ -85,7 +90,7 @@ on:
         type: boolean
         default: false
       trivy-server:
-        description: Optional URL (http(s)://host[:port]) of a Trivy server you run, for the repository scan; standalone when empty, unreachable or stale.
+        description: Optional URL of a Trivy server you run, for the repository scan (https://host[:port]; http only for localhost or a Kubernetes service name). Standalone when empty, unreachable or stale.
         type: string
         default: ""
 
@@ -161,21 +166,31 @@ jobs:
             # The whole value must match: [[ =~ ]] anchors at the ends of the
             # string, where grep would accept any one matching line of it.
             # Nothing below this line prints a value that failed the check.
-            url_re='^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?$'
-            [[ "$SERVER_URL" =~ $url_re ]] \
-              || { echo "::error::trivy-server must be http(s)://host[:port]"; exit 2; }
+            # Plain http only where the traffic stays on this host or inside
+            # one cluster (see the header); everything else must be https.
+            https_re='^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$'
+            http_re='^http://(localhost|127\.0\.0\.1|[A-Za-z0-9.-]+\.svc(\.cluster\.local)?)(:[0-9]{1,5})?$'
+            [[ "$SERVER_URL" =~ $https_re || "$SERVER_URL" =~ $http_re ]] \
+              || { echo "::error::trivy-server must be https://host[:port]; plain http is accepted only for localhost, 127.0.0.1 and Kubernetes service names (*.svc, *.svc.cluster.local)"; exit 2; }
             # Use the server only if it reports a vulnerability database no
             # older than max_age_h (see the header); the age is counted in
-            # started hours, so exactly 72 hours passes and a second more does
-            # not. A server that does not answer /version, or reports no
-            # database there, counts as away.
+            # started hours, so exactly 72 hours passes and anything more does
+            # not. A server that does not answer /version, reports no database
+            # there, gives a date this cannot read, or one more than five
+            # minutes in the future, counts as away.
             max_age_h=72
             age_h="$(curl -fsS --max-time 5 "$SERVER_URL/version" 2>/dev/null | python3 -I -c '
-          import datetime, json, sys
+          import datetime, json, re, sys
           try:
-              t = json.load(sys.stdin)["VulnerabilityDB"]["UpdatedAt"]
-              t = datetime.datetime.strptime(t[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=datetime.timezone.utc)
+              stamp = json.load(sys.stdin)["VulnerabilityDB"]["UpdatedAt"]
+              # RFC 3339 as Go writes it: any number of fraction digits, Z or an offset.
+              m = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?(Z|[+-]\d\d:\d\d)", stamp)
+              zone = "+0000" if m.group(3) == "Z" else m.group(3).replace(":", "")
+              t = datetime.datetime.strptime(m.group(1) + zone, "%Y-%m-%dT%H:%M:%S%z")
+              t += datetime.timedelta(seconds=float(m.group(2) or 0))
               age = (datetime.datetime.now(datetime.timezone.utc) - t).total_seconds()
+              if age < -300:
+                  raise ValueError("dated in the future")
               # Whole hours, rounded UP: 72 h and a minute is 73, over the limit.
               print(max(0, -int(-age // 3600)))
           except Exception:
@@ -183,7 +198,7 @@ jobs:
           ')" || age_h=unknown
             case "$age_h" in
               ''|*[!0-9]*)
-                echo "::warning::Trivy server $SERVER_URL did not answer, or did not report the age of its vulnerability database; scanning standalone (this job downloads the database)"
+                echo "::warning::Trivy server $SERVER_URL did not answer, or did not report a usable age for its vulnerability database; scanning standalone (this job downloads the database)"
                 ;;
               *)
                 if [ "$age_h" -le "$max_age_h" ]; then
