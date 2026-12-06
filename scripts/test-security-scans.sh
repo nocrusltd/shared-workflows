@@ -13,7 +13,8 @@
 #     stale, future-dated or no database, or failing the scan, the job produces
 #     the same findings standalone; each scan through the server uses a cache
 #     entry of its own under a random name, which is never on a command line
-#     or in the output, and without a random name the server is not used; a URL that is not exactly https://host[:port]
+#     or in the output, and is added to any skipped files the runner already
+#     sets; without a random name the server is not used; a URL that is not exactly https://host[:port]
 #     (or http to this host or a Kubernetes service name) is refused without
 #     being printed.
 # Needs zizmor, trivy, git and curl on PATH (the test workflow installs the pinned,
@@ -457,6 +458,21 @@ EOF2
   run_case "trivy scans standalone when it cannot make a random entry name" 0 "$work/trivy-step.sh" "$work/t-vuln" "${T[@]}" BLOCKING=false SERVER_URL="http://127.0.0.1:$port" PATH="$work/shim5:$work/shim4:$PATH"
   standalone_after "trivy without a random entry name" 'Could not make a random cache entry name'
   if [ "$(wc -l < "$work/entry.names" | tr -d ' ')" = 2 ]; then echo "ok   trivy without a random entry name: no scan was sent to the server"; else echo "FAIL trivy without a random entry name: a scan was sent to the server"; fail=1; fi
+
+  # A list of skipped files the runner already sets is kept: the entry name
+  # is added to it. Here the runner keeps the dependency file out of scans.
+  run_case "trivy keeps the runner's own skipped files in a scan through the server" 0 "$work/trivy-step.sh" "$work/t-vuln" "${T[@]}" BLOCKING=false SERVER_URL="http://127.0.0.1:$port" TRIVY_CACHE_DIR="$work/client-cache" TRIVY_SKIP_FILES=package-lock.json PATH="$work/shim4:$PATH"
+  used_server "trivy with the runner's own skipped files"
+  if signature | grep -q '^misconfig Dockerfile ' && ! signature | grep -q 'package-lock.json'; then
+    echo "ok   the runner's skipped file is not in the result of the scan through the server"
+  else
+    echo "FAIL the scan through the server did not skip the runner's skipped file:"; signature; fail=1
+  fi
+  if [ "$(wc -l < "$work/entry.names" | tr -d ' ')" = 3 ] && tail -n 1 "$work/entry.names" | grep -Eq '^package-lock\.json,scan-entry-[0-9a-f]{64}$'; then
+    echo "ok   the entry name is added to the runner's own skipped files"
+  else
+    echo "FAIL the entry name is not added to the runner's own skipped files"; fail=1
+  fi
 fi
 
 # --- report-only must survive tool errors (workflow structure) -------------

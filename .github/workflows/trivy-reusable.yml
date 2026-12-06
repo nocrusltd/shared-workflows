@@ -235,7 +235,9 @@ jobs:
           # name in that list, which matches no file, makes the name one
           # nobody can guess and no other scan uses. It goes in through the
           # environment: a command line can be read in process listings and
-          # audit logs. Without a random value the server is not used.
+          # audit logs. It is added to a list the runner already sets there,
+          # so files the runner keeps out of every scan stay out of this one.
+          # Without a random value the server is not used.
           entry=""
           if [ -n "$server" ]; then
             entry="$(python3 -I -c 'import secrets; print(secrets.token_hex(32))' 2>/dev/null)" || entry=""
@@ -244,7 +246,7 @@ jobs:
               server=""
             fi
           fi
-          if [ -n "$server" ] && TRIVY_SKIP_FILES="scan-entry-$entry" trivy "${fs[@]}" --server "$server" .; then
+          if [ -n "$server" ] && TRIVY_SKIP_FILES="${TRIVY_SKIP_FILES:+$TRIVY_SKIP_FILES,}scan-entry-$entry" trivy "${fs[@]}" --server "$server" .; then
             DB_SOURCE="Trivy server $server (database no more than $age_h hours old)"
           else
             if [ -n "$server" ]; then
