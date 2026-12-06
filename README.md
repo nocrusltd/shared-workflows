@@ -168,6 +168,25 @@ Inputs (all optional):
 | trivy | `severity` | `HIGH,CRITICAL` | Comma list of Trivy severities counted |
 | trivy | `image-ref` | empty | Also scan this image |
 | trivy | `ghcr-auth` | `false` | Log in to ghcr.io with the job token (caller grants `packages: read`) |
+| trivy | `trivy-server` | empty | URL (`http(s)://host[:port]`) of a Trivy server for the repository scan; see below |
+
+### Trivy server (self-hosted runners)
+
+A standalone scan downloads the vulnerability database every run and unpacks
+it to about 1.8 GB on the runner's disk. On self-hosted runners that share a
+disk with other workloads, pass `trivy-server` with the URL of a Trivy server
+(`trivy server`) the runner can reach. The repository scan then asks that
+server, and the runner downloads only the misconfiguration checks (a few MB).
+
+- The server receives, and keeps in its cache, what the scan found in the
+  repository: file paths, dependency names and versions, and misconfiguration
+  findings with the lines they point at. Point it only at a server you run.
+- The scan does not depend on the server. If it does not answer `/healthz`,
+  or the scan through it fails, the job scans standalone and says so in the
+  log; the job summary names where the database came from.
+- The image scan (`image-ref`) always runs standalone.
+
+Leave it empty on GitHub-hosted runners.
 
 ### Making it blocking
 

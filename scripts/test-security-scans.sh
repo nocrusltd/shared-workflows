@@ -7,15 +7,23 @@
 #   - report-only passes even with findings (and the findings are counted),
 #   - blocking fails with findings and passes on a clean fixture,
 #   - an invalid threshold input is refused,
-#   - zizmor passes when there is nothing to scan.
-# Needs zizmor and trivy on PATH (the test workflow installs the pinned,
+#   - zizmor passes when there is nothing to scan,
+#   - with a Trivy server: the repository scan uses it and the client downloads
+#     no vulnerability database; with the server unreachable, or failing the
+#     scan, the job still produces the same result standalone.
+# Needs zizmor, trivy and curl on PATH (the test workflow installs the pinned,
 # checksum-verified versions) and python3 with PyYAML.
 set -euo pipefail
 
 ZIZMOR_WF="${1:-.github/workflows/zizmor-reusable.yml}"
 TRIVY_WF="${2:-.github/workflows/trivy-reusable.yml}"
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+server_pid=""
+cleanup() {
+  if [ -n "$server_pid" ]; then kill "$server_pid" 2>/dev/null || true; wait "$server_pid" 2>/dev/null || true; fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
 fail=0
 
 extract() { # workflow-file step-name-prefix out-file
@@ -145,7 +153,7 @@ run_case "zizmor blocking fails on an unparseable workflow" 1 "$work/zizmor-step
 run_case "zizmor passes with nothing to scan" 0 "$work/zizmor-step.sh" "$work/z-none" "${Z[@]}" BLOCKING=true
 
 # --- trivy ----------------------------------------------------------------
-T=(SEVERITY=HIGH,CRITICAL IMAGE_REF= GHCR_AUTH=false GH_ACTOR= JOB_TOKEN=)
+T=(SEVERITY=HIGH,CRITICAL IMAGE_REF= GHCR_AUTH=false GH_ACTOR= JOB_TOKEN= SERVER_URL=)
 run_case "trivy report-only passes with findings" 0 "$work/trivy-step.sh" "$work/t-bad" "${T[@]}" BLOCKING=false
 grep -q 'Total findings counted: \*\*[1-9]' "$LAST_SUMMARY" && echo "ok   trivy report-only counted findings" || { echo "FAIL trivy report-only did not count findings"; fail=1; }
 run_case "trivy blocking fails with findings" 1 "$work/trivy-step.sh" "$work/t-bad" "${T[@]}" BLOCKING=true
@@ -156,7 +164,63 @@ json_n="$(sed -n 's/^Total findings counted: \*\*\([0-9]*\)\*\*$/\1/p' "$LAST_SU
 if [ -n "$json_n" ] && [ "$json_n" -gt 0 ] && [ "$sarif_n" = "$json_n" ]; then echo "ok   trivy SARIF keeps the workflow's severity ($sarif_n = $json_n)"; else echo "FAIL trivy SARIF has $sarif_n results, summary counted ${json_n:-none}"; fail=1; fi
 run_case "trivy with a repository json.py" 0 "$work/trivy-step.sh" "$work/t-shadow" "${T[@]}" BLOCKING=false SHADOW_MARKER="$work/t-shadow.marker"
 check_shadow "trivy" "$work/t-shadow.marker"
-run_case "trivy refuses an invalid severity" 2 "$work/trivy-step.sh" "$work/t-bad" SEVERITY=SEVERE IMAGE_REF= GHCR_AUTH=false GH_ACTOR= JOB_TOKEN= BLOCKING=false
+run_case "trivy refuses an invalid severity" 2 "$work/trivy-step.sh" "$work/t-bad" SEVERITY=SEVERE IMAGE_REF= GHCR_AUTH=false GH_ACTOR= JOB_TOKEN= SERVER_URL= BLOCKING=false
+
+# --- trivy client/server mode (input trivy-server) -------------------------
+# The standalone result every server case below must reproduce.
+run_case "trivy standalone baseline for the server cases" 0 "$work/trivy-step.sh" "$work/t-bad" "${T[@]}" BLOCKING=false
+base_n="$(sed -n 's/^Total findings counted: \*\*\([0-9]*\)\*\*$/\1/p' "$LAST_SUMMARY")"
+grep -q '^Vulnerability database for the repository scan: downloaded by this job$' "$LAST_SUMMARY" && echo "ok   trivy standalone names its database source" || { echo "FAIL trivy standalone does not name its database source"; fail=1; }
+same_result() { # name: the last case counted what the standalone baseline counted
+  local n; n="$(sed -n 's/^Total findings counted: \*\*\([0-9]*\)\*\*$/\1/p' "$LAST_SUMMARY")"
+  if [ -n "$base_n" ] && [ "$base_n" -gt 0 ] && [ "$n" = "$base_n" ]; then echo "ok   $1: same findings as standalone ($n)"; else echo "FAIL $1: counted '$n', standalone counted '$base_n'"; fail=1; fi
+}
+last_log() { echo "$(dirname "$LAST_SUMMARY")/log"; }
+
+run_case "trivy refuses a trivy-server URL with a path or credentials" 2 "$work/trivy-step.sh" "$work/t-bad" "${T[@]}" BLOCKING=false SERVER_URL=http://user:secret@127.0.0.1:1/x
+if grep -q 'secret' "$(last_log)"; then echo "FAIL trivy printed the refused trivy-server URL"; fail=1; else echo "ok   trivy does not print a refused trivy-server URL"; fi
+
+# Nothing listens on port 1: the health check fails and the scan runs standalone.
+run_case "trivy scans standalone when the server is unreachable" 0 "$work/trivy-step.sh" "$work/t-bad" "${T[@]}" BLOCKING=false SERVER_URL=http://127.0.0.1:1
+same_result "trivy with an unreachable server"
+grep -q 'did not answer its health check' "$(last_log)" && grep -q '^Vulnerability database for the repository scan: downloaded by this job$' "$LAST_SUMMARY" \
+  && echo "ok   trivy reports the unreachable server and the standalone scan" || { echo "FAIL trivy did not report the unreachable server"; fail=1; }
+
+# A real server on a free local port. It reuses the database the standalone
+# cases above already downloaded; the client gets an empty cache directory of
+# its own, so a database file there means the client downloaded one.
+port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+trivy server --listen "127.0.0.1:$port" --cache-dir "$work/trivy-cache" > "$work/server.log" 2>&1 &
+server_pid=$!
+up=0
+for _ in $(seq 1 90); do
+  if curl -fsS --max-time 2 -o /dev/null "http://127.0.0.1:$port/healthz" 2>/dev/null; then up=1; break; fi
+  kill -0 "$server_pid" 2>/dev/null || break
+  sleep 2
+done
+if [ "$up" != 1 ]; then
+  echo "FAIL the test Trivy server did not start"; tail -n 15 "$work/server.log"; fail=1
+else
+  run_case "trivy scans through a server" 0 "$work/trivy-step.sh" "$work/t-bad" "${T[@]}" BLOCKING=false SERVER_URL="http://127.0.0.1:$port" TRIVY_CACHE_DIR="$work/client-cache"
+  same_result "trivy through a server"
+  grep -q "^Vulnerability database for the repository scan: Trivy server http://127.0.0.1:$port\$" "$LAST_SUMMARY" && echo "ok   trivy names the server as its database source" || { echo "FAIL trivy does not name the server as its database source"; fail=1; }
+  if [ -e "$work/client-cache/db/trivy.db" ]; then echo "FAIL the client downloaded a vulnerability database although it used the server"; fail=1; else echo "ok   the client downloaded no vulnerability database"; fi
+
+  # The server answers its health check but the scan through it fails: a
+  # trivy that refuses --server stands in for a version or protocol mismatch.
+  real_trivy="$(command -v trivy)"
+  mkdir -p "$work/shim3"
+  cat > "$work/shim3/trivy" <<EOF2
+#!/usr/bin/env bash
+for a in "\$@"; do [ "\$a" = --server ] && { echo "simulated server failure" >&2; exit 1; }; done
+exec "$real_trivy" "\$@"
+EOF2
+  chmod +x "$work/shim3/trivy"
+  run_case "trivy scans standalone when the scan through the server fails" 0 "$work/trivy-step.sh" "$work/t-bad" "${T[@]}" BLOCKING=false SERVER_URL="http://127.0.0.1:$port" PATH="$work/shim3:$PATH"
+  same_result "trivy after a failed server scan"
+  grep -q 'simulated server failure' "$(last_log)" && grep -q 'failed; scanning standalone' "$(last_log)" && grep -q '^Vulnerability database for the repository scan: downloaded by this job$' "$LAST_SUMMARY" \
+    && echo "ok   trivy reports the failed server scan and the standalone scan" || { echo "FAIL trivy did not report the failed server scan"; fail=1; }
+fi
 
 # --- report-only must survive tool errors (workflow structure) -------------
 # continue-on-error is a workflow-level setting the step scripts cannot show,
