@@ -165,16 +165,19 @@ jobs:
             [[ "$SERVER_URL" =~ $url_re ]] \
               || { echo "::error::trivy-server must be http(s)://host[:port]"; exit 2; }
             # Use the server only if it reports a vulnerability database no
-            # older than max_age_h (see the header). A server that does not
-            # answer /version, or reports no database there, counts as away.
+            # older than max_age_h (see the header); the age is counted in
+            # started hours, so exactly 72 hours passes and a second more does
+            # not. A server that does not answer /version, or reports no
+            # database there, counts as away.
             max_age_h=72
             age_h="$(curl -fsS --max-time 5 "$SERVER_URL/version" 2>/dev/null | python3 -I -c '
           import datetime, json, sys
           try:
               t = json.load(sys.stdin)["VulnerabilityDB"]["UpdatedAt"]
               t = datetime.datetime.strptime(t[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=datetime.timezone.utc)
-              age = datetime.datetime.now(datetime.timezone.utc) - t
-              print(max(0, int(age.total_seconds() // 3600)))
+              age = (datetime.datetime.now(datetime.timezone.utc) - t).total_seconds()
+              # Whole hours, rounded UP: 72 h and a minute is 73, over the limit.
+              print(max(0, -int(-age // 3600)))
           except Exception:
               print("unknown")
           ')" || age_h=unknown
@@ -194,7 +197,7 @@ jobs:
           fs=(fs --scanners vuln,misconfig "${common[@]}" --format json --output "$OUT_DIR/fs.json")
           export DB_SOURCE="downloaded by this job"
           if [ -n "$server" ] && trivy "${fs[@]}" --server "$server" .; then
-            DB_SOURCE="Trivy server $server (database $age_h hours old)"
+            DB_SOURCE="Trivy server $server (database no more than $age_h hours old)"
           else
             if [ -n "$server" ]; then
               echo "::warning::The scan through Trivy server $server failed; scanning standalone (this job downloads the vulnerability database)"

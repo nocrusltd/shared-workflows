@@ -282,6 +282,18 @@ stub stale 2020-01-01T00:00:00.000000000Z
 run_case "trivy scans standalone when the server's database is stale" 0 "$work/trivy-step.sh" "$work/t-vuln" "${T[@]}" BLOCKING=false SERVER_URL="http://127.0.0.1:$stub_port"
 standalone_after "trivy with a stale server" 'hours old (limit 72)'
 not_sent "trivy with a stale server"
+# The limit is on the real age, not on whole hours rounded down: 72 h 30 min
+# is too old, 71 h 30 min is not (that stand-in is sent the scan, fails it,
+# and the job falls back, which is how the test sees it was chosen).
+ago() { python3 -c 'import datetime, sys; print((datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=int(sys.argv[1]))).strftime("%Y-%m-%dT%H:%M:%S.000000000Z"))' "$1"; }
+stub over "$(ago $((72 * 60 + 30)))"
+run_case "trivy scans standalone when the server's database is 72 h 30 min old" 0 "$work/trivy-step.sh" "$work/t-vuln" "${T[@]}" BLOCKING=false SERVER_URL="http://127.0.0.1:$stub_port"
+standalone_after "trivy with a database 72 h 30 min old" '73 hours old (limit 72)'
+not_sent "trivy with a database 72 h 30 min old"
+stub under "$(ago $((71 * 60 + 30)))"
+run_case "trivy uses a server whose database is 71 h 30 min old" 0 "$work/trivy-step.sh" "$work/t-vuln" "${T[@]}" BLOCKING=false SERVER_URL="http://127.0.0.1:$stub_port"
+if grep -q '^POST ' "$stub_hits"; then echo "ok   trivy with a database 71 h 30 min old: the scan was sent to the server"; else echo "FAIL trivy with a database 71 h 30 min old: the server was not used"; fail=1; fi
+standalone_after "trivy after the stand-in server failed the scan" 'failed; scanning standalone'
 stub noage ""
 run_case "trivy scans standalone when the server reports no database age" 0 "$work/trivy-step.sh" "$work/t-vuln" "${T[@]}" BLOCKING=false SERVER_URL="http://127.0.0.1:$stub_port"
 standalone_after "trivy with a server that reports no database age" 'did not report the age'
@@ -304,7 +316,7 @@ if [ "$up" != 1 ]; then
 else
   run_case "trivy scans through a server" 0 "$work/trivy-step.sh" "$work/t-vuln" "${T[@]}" BLOCKING=false SERVER_URL="http://127.0.0.1:$port" TRIVY_CACHE_DIR="$work/client-cache"
   same_result "trivy through a server"
-  grep -Eq "^Vulnerability database for the repository scan: Trivy server http://127.0.0.1:$port \(database [0-9]+ hours old\)\$" "$LAST_SUMMARY" && echo "ok   trivy names the server as its database source" || { echo "FAIL trivy does not name the server as its database source"; fail=1; }
+  grep -Eq "^Vulnerability database for the repository scan: Trivy server http://127.0.0.1:$port \(database no more than [0-9]+ hours old\)\$" "$LAST_SUMMARY" && echo "ok   trivy names the server as its database source" || { echo "FAIL trivy does not name the server as its database source"; fail=1; }
   if [ -e "$work/client-cache/db/trivy.db" ]; then echo "FAIL the client downloaded a vulnerability database although it used the server"; fail=1; else echo "ok   the client downloaded no vulnerability database"; fi
 
   # The server is healthy and current but the scan through it fails: a trivy
