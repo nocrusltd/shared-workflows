@@ -195,6 +195,17 @@ server, and the runner downloads only the misconfiguration checks (a few MB).
   without failing. That is the server's own statement and cannot be checked
   from the runner, so whoever turns on `blocking` with a server is relying on
   that server being kept running and up to date.
+- Every scan through the server gets a cache entry of its own, under a random
+  name. Left alone, Trivy names the entry for a clean git checkout after the
+  commit, and any client of the server can store an entry and can ask for the
+  findings of an entry it can name: one that knew the commit could store an
+  entry first, so that the scan reports that entry instead of the repository,
+  or could ask for the scan's findings afterwards. The random name closes
+  both, also between the repositories that share one server. For a clean git
+  checkout the server keeps the entry after the scan, and Trivy's default
+  file cache has no expiry, so the server's cache grows with every scan:
+  clear it from time to time, or give the server a Redis cache with
+  `--cache-ttl`.
 - The scan does not depend on the server. If it does not answer, its database
   is too old, or the scan through it fails, the job scans standalone and says
   so in the log; the job summary names where the database came from.
