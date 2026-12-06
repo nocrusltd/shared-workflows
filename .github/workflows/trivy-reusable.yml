@@ -61,6 +61,14 @@ name: Vulnerability and IaC scan (Trivy, shared)
 #     `blocking` caller. This is the server's own statement: a server that
 #     misreports its database cannot be caught from here, which is one more
 #     reason to use only a server you run.
+#   - Every scan through the server gets a cache entry of its own, under a
+#     random name. Left alone, Trivy names the entry for a clean git checkout
+#     after the commit, and any client of the server can store an entry and
+#     can ask for the findings of an entry it can name. One that knew the
+#     commit could store an entry first, and this scan would report that
+#     entry instead of the repository; or it could ask for this scan's
+#     findings afterwards. A random name closes both, also between the
+#     repositories that share one server, which a server token would not.
 #   - The scan never depends on the server. If it does not answer, its
 #     database is too old, or the scan through it fails, the job scans
 #     standalone as before and says so in the log and the summary.
@@ -221,7 +229,22 @@ jobs:
           fi
           fs=(fs --scanners vuln,misconfig "${common[@]}" --format json --output "$OUT_DIR/fs.json")
           export DB_SOURCE="downloaded by this job"
-          if [ -n "$server" ] && trivy "${fs[@]}" --server "$server" .; then
+          # A cache entry of its own for this scan (see the header). Trivy
+          # derives the entry's name from the commit and the scan options,
+          # the list of skipped files among them, so a random 256-bit file
+          # name in that list, which matches no file, makes the name one
+          # nobody can guess and no other scan uses. It goes in through the
+          # environment: a command line can be read in process listings and
+          # audit logs. Without a random value the server is not used.
+          entry=""
+          if [ -n "$server" ]; then
+            entry="$(python3 -I -c 'import secrets; print(secrets.token_hex(32))' 2>/dev/null)" || entry=""
+            if [[ ! "$entry" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::warning::Could not make a random cache entry name for the scan through Trivy server $server; scanning standalone (this job downloads the vulnerability database)"
+              server=""
+            fi
+          fi
+          if [ -n "$server" ] && TRIVY_SKIP_FILES="scan-entry-$entry" trivy "${fs[@]}" --server "$server" .; then
             DB_SOURCE="Trivy server $server (database no more than $age_h hours old)"
           else
             if [ -n "$server" ]; then

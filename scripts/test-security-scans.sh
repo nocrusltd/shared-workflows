@@ -11,10 +11,12 @@
 #   - with a Trivy server: the repository scan uses it and the client downloads
 #     no vulnerability database; with the server unreachable, reporting a
 #     stale, future-dated or no database, or failing the scan, the job produces
-#     the same findings standalone; a URL that is not exactly https://host[:port]
+#     the same findings standalone; each scan through the server uses a cache
+#     entry of its own under a random name, which is never on a command line
+#     or in the output, and without a random name the server is not used; a URL that is not exactly https://host[:port]
 #     (or http to this host or a Kubernetes service name) is refused without
 #     being printed.
-# Needs zizmor, trivy and curl on PATH (the test workflow installs the pinned,
+# Needs zizmor, trivy, git and curl on PATH (the test workflow installs the pinned,
 # checksum-verified versions) and python3 with PyYAML.
 set -euo pipefail
 
@@ -369,6 +371,92 @@ EOF2
   run_case "trivy scans standalone when the scan through the server fails" 0 "$work/trivy-step.sh" "$work/t-vuln" "${T[@]}" BLOCKING=false SERVER_URL="http://127.0.0.1:$port" PATH="$work/shim3:$PATH"
   standalone_after "trivy after a failed server scan" 'failed; scanning standalone'
   grep -q 'simulated server failure' "$(last_log)" && echo "ok   trivy tried the server before falling back" || { echo "FAIL trivy did not try the server"; fail=1; }
+
+  # Every scan through the server uses a cache entry of its own. For a clean
+  # git checkout Trivy would name the entry after the commit and use whatever
+  # the server holds under that name, whoever stored it. Here an earlier scan
+  # of a commit leaves its entry on the server; then a dependency file appears
+  # that git ignores, so the checkout is still clean and the commit the same.
+  # A scan that used the earlier entry would not report that file.
+  # A trivy that notes how each scan through a server was started (the name
+  # in the environment, and the command line) and then runs the real one.
+  mkdir -p "$work/shim4"
+  cat > "$work/shim4/trivy" <<EOF2
+#!/usr/bin/env bash
+for a in "\$@"; do
+  if [ "\$a" = --server ]; then
+    printf '%s\n' "\${TRIVY_SKIP_FILES-}" >> "$work/entry.names"
+    printf '%s\n' "\$*" >> "$work/entry.argv"
+  fi
+done
+exec "$real_trivy" "\$@"
+EOF2
+  chmod +x "$work/shim4/trivy"
+  : > "$work/entry.names"; : > "$work/entry.argv"
+  used_server() { # name: the last case's result came through the server
+    if grep -q "^Vulnerability database for the repository scan: Trivy server http://127.0.0.1:$port " "$LAST_SUMMARY"; then echo "ok   $1: scanned through the server"; else echo "FAIL $1: did not scan through the server"; fail=1; fi
+  }
+  mkdir -p "$work/t-git"
+  cp "$work/t-vuln/Dockerfile" "$work/t-git/Dockerfile"
+  printf 'late/\n' > "$work/t-git/.gitignore"
+  git -C "$work/t-git" -c init.defaultBranch=main init -q
+  git -C "$work/t-git" add -A
+  git -C "$work/t-git" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -q -m fixture
+  run_case "trivy scans a clean git checkout through a server" 0 "$work/trivy-step.sh" "$work/t-git" "${T[@]}" BLOCKING=false SERVER_URL="http://127.0.0.1:$port" TRIVY_CACHE_DIR="$work/client-cache" PATH="$work/shim4:$PATH"
+  used_server "trivy on a clean git checkout"
+  entry_runs=("$(dirname "$LAST_SUMMARY")")
+  if signature | grep -q '^misconfig Dockerfile ' && ! signature | grep -q '^vuln '; then
+    echo "ok   the first scan of the commit reports the Dockerfile and no dependency"
+  else
+    echo "FAIL the first scan of the commit does not report what the fixture holds:"; signature; fail=1
+  fi
+  mkdir -p "$work/t-git/late"
+  cp "$work/t-vuln/package-lock.json" "$work/t-git/late/package-lock.json"
+  if [ -z "$(git -C "$work/t-git" status --porcelain)" ]; then
+    echo "ok   the checkout is still clean after the ignored file was added"
+  else
+    echo "FAIL the fixture checkout is not clean, so this does not test the commit-named entry"; fail=1
+  fi
+  run_case "trivy scans the same commit through the server again" 0 "$work/trivy-step.sh" "$work/t-git" "${T[@]}" BLOCKING=false SERVER_URL="http://127.0.0.1:$port" TRIVY_CACHE_DIR="$work/client-cache" PATH="$work/shim4:$PATH"
+  used_server "trivy on the same commit again"
+  entry_runs+=("$(dirname "$LAST_SUMMARY")")
+  if signature | grep -q '^vuln late/package-lock.json .* lodash 4.17.15$'; then
+    echo "ok   a scan does not use the entry an earlier scan of the same commit stored"
+  else
+    echo "FAIL the second scan of the commit reported an earlier scan's entry, not the files:"; signature; fail=1
+  fi
+  # The names: one per scan, 256 random bits each, never the same twice, and
+  # only in the environment of the scan: not on its command line, and not in
+  # the log, the summary or the reports.
+  names_ok=1
+  [ "$(wc -l < "$work/entry.names" | tr -d ' ')" = 2 ] || names_ok=0
+  if grep -Evq '^scan-entry-[0-9a-f]{64}$' "$work/entry.names"; then names_ok=0; fi
+  [ "$(sort -u "$work/entry.names" | wc -l | tr -d ' ')" = 2 ] || names_ok=0
+  if [ "$names_ok" = 1 ]; then
+    echo "ok   each scan through the server has its own random entry name"
+  else
+    echo "FAIL the scans through the server do not each have their own random entry name (names seen: $(wc -l < "$work/entry.names" | tr -d ' '), distinct: $(sort -u "$work/entry.names" | wc -l | tr -d ' '))"; fail=1
+  fi
+  if [ "$names_ok" = 1 ]; then
+    leaked=0
+    while IFS= read -r entry_name; do
+      if grep -qF -- "$entry_name" "$work/entry.argv" || grep -rqF -- "$entry_name" "${entry_runs[@]}"; then leaked=1; fi
+    done < "$work/entry.names"
+    if [ "$leaked" = 0 ]; then echo "ok   the entry names are not on a command line or in the output"; else echo "FAIL an entry name is on a command line or in the output"; fail=1; fi
+  fi
+
+  # No random name, no server: a python3 that fails when asked for one.
+  real_python="$(command -v python3)"
+  mkdir -p "$work/shim5"
+  cat > "$work/shim5/python3" <<EOF2
+#!/usr/bin/env bash
+for a in "\$@"; do case "\$a" in *secrets*) exit 1 ;; esac; done
+exec "$real_python" "\$@"
+EOF2
+  chmod +x "$work/shim5/python3"
+  run_case "trivy scans standalone when it cannot make a random entry name" 0 "$work/trivy-step.sh" "$work/t-vuln" "${T[@]}" BLOCKING=false SERVER_URL="http://127.0.0.1:$port" PATH="$work/shim5:$work/shim4:$PATH"
+  standalone_after "trivy without a random entry name" 'Could not make a random cache entry name'
+  if [ "$(wc -l < "$work/entry.names" | tr -d ' ')" = 2 ]; then echo "ok   trivy without a random entry name: no scan was sent to the server"; else echo "FAIL trivy without a random entry name: a scan was sent to the server"; fail=1; fi
 fi
 
 # --- report-only must survive tool errors (workflow structure) -------------
