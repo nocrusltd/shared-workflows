@@ -7,15 +7,30 @@
 #   - report-only passes even with findings (and the findings are counted),
 #   - blocking fails with findings and passes on a clean fixture,
 #   - an invalid threshold input is refused,
-#   - zizmor passes when there is nothing to scan.
-# Needs zizmor and trivy on PATH (the test workflow installs the pinned,
+#   - zizmor passes when there is nothing to scan,
+#   - with a Trivy server: the repository scan uses it and the client downloads
+#     no vulnerability database; with the server unreachable, reporting a
+#     stale, future-dated or no database, or failing the scan, the job produces
+#     the same findings standalone; a URL that is not exactly https://host[:port]
+#     (or http to this host or a Kubernetes service name) is refused without
+#     being printed.
+# Needs zizmor, trivy and curl on PATH (the test workflow installs the pinned,
 # checksum-verified versions) and python3 with PyYAML.
 set -euo pipefail
 
 ZIZMOR_WF="${1:-.github/workflows/zizmor-reusable.yml}"
 TRIVY_WF="${2:-.github/workflows/trivy-reusable.yml}"
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+server_pid=""
+stub_pids=()
+cleanup() {
+  local pid
+  for pid in "$server_pid" ${stub_pids[@]+"${stub_pids[@]}"}; do
+    if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+  done
+  rm -rf "$work"
+}
+trap cleanup EXIT
 fail=0
 
 extract() { # workflow-file step-name-prefix out-file
@@ -145,7 +160,7 @@ run_case "zizmor blocking fails on an unparseable workflow" 1 "$work/zizmor-step
 run_case "zizmor passes with nothing to scan" 0 "$work/zizmor-step.sh" "$work/z-none" "${Z[@]}" BLOCKING=true
 
 # --- trivy ----------------------------------------------------------------
-T=(SEVERITY=HIGH,CRITICAL IMAGE_REF= GHCR_AUTH=false GH_ACTOR= JOB_TOKEN=)
+T=(SEVERITY=HIGH,CRITICAL IMAGE_REF= GHCR_AUTH=false GH_ACTOR= JOB_TOKEN= SERVER_URL=)
 run_case "trivy report-only passes with findings" 0 "$work/trivy-step.sh" "$work/t-bad" "${T[@]}" BLOCKING=false
 grep -q 'Total findings counted: \*\*[1-9]' "$LAST_SUMMARY" && echo "ok   trivy report-only counted findings" || { echo "FAIL trivy report-only did not count findings"; fail=1; }
 run_case "trivy blocking fails with findings" 1 "$work/trivy-step.sh" "$work/t-bad" "${T[@]}" BLOCKING=true
@@ -156,7 +171,205 @@ json_n="$(sed -n 's/^Total findings counted: \*\*\([0-9]*\)\*\*$/\1/p' "$LAST_SU
 if [ -n "$json_n" ] && [ "$json_n" -gt 0 ] && [ "$sarif_n" = "$json_n" ]; then echo "ok   trivy SARIF keeps the workflow's severity ($sarif_n = $json_n)"; else echo "FAIL trivy SARIF has $sarif_n results, summary counted ${json_n:-none}"; fail=1; fi
 run_case "trivy with a repository json.py" 0 "$work/trivy-step.sh" "$work/t-shadow" "${T[@]}" BLOCKING=false SHADOW_MARKER="$work/t-shadow.marker"
 check_shadow "trivy" "$work/t-shadow.marker"
-run_case "trivy refuses an invalid severity" 2 "$work/trivy-step.sh" "$work/t-bad" SEVERITY=SEVERE IMAGE_REF= GHCR_AUTH=false GH_ACTOR= JOB_TOKEN= BLOCKING=false
+run_case "trivy refuses an invalid severity" 2 "$work/trivy-step.sh" "$work/t-bad" SEVERITY=SEVERE IMAGE_REF= GHCR_AUTH=false GH_ACTOR= JOB_TOKEN= SERVER_URL= BLOCKING=false
+
+# --- trivy client/server mode (input trivy-server) -------------------------
+# A fixture with both kinds of finding: a dependency with known HIGH and
+# CRITICAL vulnerabilities (matched against the vulnerability database, which
+# is what the server replaces) and a Dockerfile misconfiguration (checked on
+# the client in either mode).
+mkdir -p "$work/t-vuln"
+cp "$work/t-bad/Dockerfile" "$work/t-vuln/Dockerfile"
+cat > "$work/t-vuln/package-lock.json" <<'EOF'
+{"name":"t","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{"":{"name":"t","version":"1.0.0","dependencies":{"lodash":"4.17.15"}},"node_modules/lodash":{"version":"4.17.15","resolved":"https://registry.npmjs.org/lodash/-/lodash-4.17.15.tgz","integrity":"sha512-8xOcRHvCjnocdS5cpwXQXVzmmh5e5+saE2QGoeQmbKmRS6J3VQppPOIt0MnmE+4xlZoumy0GPG0D0MVIQbNA1A=="}}}
+EOF
+signature() { # the last case's findings, one per line: kind, target, id, package, version
+  python3 -I - "$(dirname "$LAST_SUMMARY")/out/fs.json" <<'PY'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except Exception as e:
+    print("no result: %s" % e); sys.exit(0)
+rows = []
+for r in d.get("Results") or []:
+    for v in r.get("Vulnerabilities") or []:
+        rows.append("vuln %s %s %s %s" % (r.get("Target"), v.get("VulnerabilityID"), v.get("PkgName"), v.get("InstalledVersion")))
+    for m in r.get("Misconfigurations") or []:
+        if m.get("Status") == "FAIL":
+            rows.append("misconfig %s %s" % (r.get("Target"), m.get("ID")))
+print("\n".join(sorted(rows)))
+PY
+}
+last_log() { echo "$(dirname "$LAST_SUMMARY")/log"; }
+standalone_line='^Vulnerability database for the repository scan: downloaded by this job$'
+
+# The standalone result every server case below must reproduce.
+run_case "trivy standalone baseline for the server cases" 0 "$work/trivy-step.sh" "$work/t-vuln" "${T[@]}" BLOCKING=false
+base_sig="$(signature)"
+if echo "$base_sig" | grep -q '^vuln package-lock.json .* lodash 4.17.15$' && echo "$base_sig" | grep -q '^misconfig Dockerfile '; then
+  echo "ok   trivy standalone baseline has a dependency vulnerability and a misconfiguration"
+else
+  echo "FAIL trivy standalone baseline lacks a dependency vulnerability or a misconfiguration:"; echo "$base_sig"; fail=1
+fi
+grep -q "$standalone_line" "$LAST_SUMMARY" && echo "ok   trivy standalone names its database source" || { echo "FAIL trivy standalone does not name its database source"; fail=1; }
+same_result() { # name: the last case found exactly what the standalone baseline found
+  local sig; sig="$(signature)"
+  if [ -n "$base_sig" ] && [ "$sig" = "$base_sig" ]; then
+    echo "ok   $1: same findings as standalone ($(echo "$sig" | wc -l | tr -d ' '))"
+  else
+    echo "FAIL $1: findings differ from standalone"; diff <(echo "$base_sig") <(echo "$sig") || true; fail=1
+  fi
+}
+standalone_after() { # name, text the log must carry: fell back, said why, same findings
+  same_result "$1"
+  if grep -q "$2" "$(last_log)" && grep -q "$standalone_line" "$LAST_SUMMARY"; then
+    echo "ok   $1: reported, and scanned standalone"
+  else
+    echo "FAIL $1: no '$2' in the log, or the summary does not say standalone"; fail=1
+  fi
+}
+
+# Refused URLs: anything but http(s)://host[:port], judged on the whole value.
+# The second has a valid first line, which a line-by-line check would accept.
+refused() { # name value
+  run_case "trivy refuses $1" 2 "$work/trivy-step.sh" "$work/t-vuln" "${T[@]}" BLOCKING=false SERVER_URL="$2"
+  if grep -q 'hunter2' "$(last_log)"; then echo "FAIL trivy printed $1"; fail=1; else echo "ok   trivy does not print $1"; fi
+}
+refused "a trivy-server URL with credentials and a path" 'http://user:hunter2@127.0.0.1:1/x'
+refused "a multi-line trivy-server value whose first line is valid" $'http://127.0.0.1:1\nhttp://user:hunter2@127.0.0.1:1/x'
+refused "a trivy-server URL with a trailing newline" $'http://127.0.0.1:1\n'
+# Plain http is for this host or a Kubernetes service name. .example and
+# .invalid never resolve, so no request leaves the machine if the check is lost.
+refused "a plain-http trivy-server URL to another host" 'http://server.example:4954'
+refused "a plain-http URL that only starts like a service name" 'http://x.svc.example:4954'
+refused "a trivy-server port above 65535" 'https://server.invalid:65536'
+refused "a trivy-server port of 0" 'https://server.invalid:0'
+accepted() { # name value: the value passes the check (nothing answers, so the scan runs standalone)
+  run_case "trivy accepts $1" 0 "$work/trivy-step.sh" "$work/t-vuln" "${T[@]}" BLOCKING=false SERVER_URL="$2"
+  grep -q 'did not answer' "$(last_log)" && echo "ok   trivy tried $1" || { echo "FAIL trivy did not try $1"; fail=1; }
+}
+accepted "an https trivy-server URL" 'https://server.invalid:4954'
+accepted "an https trivy-server URL without a port" 'https://server.invalid'
+accepted "the highest port" 'https://server.invalid:65535'
+accepted "a port written with leading zeros" 'https://server.invalid:00089'
+accepted "a plain-http Kubernetes service name" 'http://trivy-server.ci.svc:4954'
+accepted "a plain-http cluster-local service name" 'http://trivy-server.ci.svc.cluster.local:4954'
+
+# Nothing listens on port 1.
+run_case "trivy scans standalone when the server is unreachable" 0 "$work/trivy-step.sh" "$work/t-vuln" "${T[@]}" BLOCKING=false SERVER_URL=http://127.0.0.1:1
+standalone_after "trivy with an unreachable server" 'did not answer'
+
+# A stand-in server that answers /version with a given database date and
+# records any other request. A scan must never be sent to it.
+cat > "$work/stub.py" <<'PY'
+import http.server, json, sys
+port_file, hits, updated_at = sys.argv[1:4]
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def do_GET(self):
+        if self.path != "/version":
+            open(hits, "a").write("GET %s\n" % self.path)
+            self.send_response(404); self.end_headers(); return
+        db = {"UpdatedAt": updated_at} if updated_at else {}
+        body = json.dumps({"Version": "0.0.0", "VulnerabilityDB": db}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_POST(self):
+        open(hits, "a").write("POST %s\n" % self.path)
+        self.send_response(500); self.end_headers()
+srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+open(port_file, "w").write(str(srv.server_port))
+srv.serve_forever()
+PY
+stub() { # name updated-at -> sets stub_port, stub_hits
+  stub_hits="$work/stub-$1.hits"; : > "$stub_hits"; rm -f "$work/stub-$1.port"
+  python3 -I "$work/stub.py" "$work/stub-$1.port" "$stub_hits" "$2" &
+  stub_pids+=($!)
+  for _ in $(seq 1 50); do [ -s "$work/stub-$1.port" ] && break; sleep 0.1; done
+  stub_port="$(cat "$work/stub-$1.port")"
+}
+not_sent() { # name
+  if [ -s "$stub_hits" ]; then echo "FAIL $1: a request other than /version reached the server:"; cat "$stub_hits"; fail=1; else echo "ok   $1: no scan was sent to the server"; fi
+}
+stub stale 2020-01-01T00:00:00.000000000Z
+run_case "trivy scans standalone when the server's database is stale" 0 "$work/trivy-step.sh" "$work/t-vuln" "${T[@]}" BLOCKING=false SERVER_URL="http://127.0.0.1:$stub_port"
+standalone_after "trivy with a stale server" 'hours old (limit 72)'
+not_sent "trivy with a stale server"
+# The limit is on the real age, not on whole hours rounded down: 72 h 30 min
+# is too old, 71 h 30 min is not (that stand-in is sent the scan, fails it,
+# and the job falls back, which is how the test sees it was chosen).
+ago() { # minutes [utc-offset-hours]: that long ago as RFC 3339, in UTC (Z) or at the given offset
+  python3 -c '
+import datetime, sys
+off = int(sys.argv[2]) if len(sys.argv) > 2 else None
+t = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=int(sys.argv[1]))
+if off is None:
+    print(t.strftime("%Y-%m-%dT%H:%M:%S.123456789Z"))
+else:
+    print(t.astimezone(datetime.timezone(datetime.timedelta(hours=off))).strftime("%Y-%m-%dT%H:%M:%S.123456789") + "%+03d:00" % off)
+' "$@"
+}
+stub over "$(ago $((72 * 60 + 30)))"
+run_case "trivy scans standalone when the server's database is 72 h 30 min old" 0 "$work/trivy-step.sh" "$work/t-vuln" "${T[@]}" BLOCKING=false SERVER_URL="http://127.0.0.1:$stub_port"
+standalone_after "trivy with a database 72 h 30 min old" '73 hours old (limit 72)'
+not_sent "trivy with a database 72 h 30 min old"
+stub under "$(ago $((71 * 60 + 30)))"
+run_case "trivy uses a server whose database is 71 h 30 min old" 0 "$work/trivy-step.sh" "$work/t-vuln" "${T[@]}" BLOCKING=false SERVER_URL="http://127.0.0.1:$stub_port"
+if grep -q '^POST ' "$stub_hits"; then echo "ok   trivy with a database 71 h 30 min old: the scan was sent to the server"; else echo "FAIL trivy with a database 71 h 30 min old: the server was not used"; fail=1; fi
+standalone_after "trivy after the stand-in server failed the scan" 'failed; scanning standalone'
+# The same instant written at +05:00 reads five hours younger if the offset is
+# ignored, which would let it through.
+stub offset "$(ago $((72 * 60 + 30)) 5)"
+run_case "trivy reads the offset of the server's database date" 0 "$work/trivy-step.sh" "$work/t-vuln" "${T[@]}" BLOCKING=false SERVER_URL="http://127.0.0.1:$stub_port"
+standalone_after "trivy with a database 72 h 30 min old, written at +05:00" '73 hours old (limit 72)'
+not_sent "trivy with a database 72 h 30 min old, written at +05:00"
+stub future "$(ago -1440)"
+run_case "trivy scans standalone when the server's database is dated in the future" 0 "$work/trivy-step.sh" "$work/t-vuln" "${T[@]}" BLOCKING=false SERVER_URL="http://127.0.0.1:$stub_port"
+standalone_after "trivy with a future-dated database" 'did not report a usable age'
+not_sent "trivy with a future-dated database"
+stub noage ""
+run_case "trivy scans standalone when the server reports no database age" 0 "$work/trivy-step.sh" "$work/t-vuln" "${T[@]}" BLOCKING=false SERVER_URL="http://127.0.0.1:$stub_port"
+standalone_after "trivy with a server that reports no database age" 'did not report a usable age'
+not_sent "trivy with a server that reports no database age"
+
+# A real server on a free local port. It reuses the database the standalone
+# cases above already downloaded; the client gets an empty cache directory of
+# its own, so a database file there means the client downloaded one.
+port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+trivy server --listen "127.0.0.1:$port" --cache-dir "$work/trivy-cache" > "$work/server.log" 2>&1 &
+server_pid=$!
+up=0
+for _ in $(seq 1 90); do
+  if curl -fsS --max-time 2 -o /dev/null "http://127.0.0.1:$port/version" 2>/dev/null; then up=1; break; fi
+  kill -0 "$server_pid" 2>/dev/null || break
+  sleep 2
+done
+if [ "$up" != 1 ]; then
+  echo "FAIL the test Trivy server did not start"; tail -n 15 "$work/server.log"; fail=1
+else
+  run_case "trivy scans through a server" 0 "$work/trivy-step.sh" "$work/t-vuln" "${T[@]}" BLOCKING=false SERVER_URL="http://127.0.0.1:$port" TRIVY_CACHE_DIR="$work/client-cache"
+  same_result "trivy through a server"
+  grep -Eq "^Vulnerability database for the repository scan: Trivy server http://127.0.0.1:$port \(database no more than [0-9]+ hours old\)\$" "$LAST_SUMMARY" && echo "ok   trivy names the server as its database source" || { echo "FAIL trivy does not name the server as its database source"; fail=1; }
+  if [ -e "$work/client-cache/db/trivy.db" ]; then echo "FAIL the client downloaded a vulnerability database although it used the server"; fail=1; else echo "ok   the client downloaded no vulnerability database"; fi
+
+  # The server is healthy and current but the scan through it fails: a trivy
+  # that refuses --server stands in for a version or protocol mismatch.
+  real_trivy="$(command -v trivy)"
+  mkdir -p "$work/shim3"
+  cat > "$work/shim3/trivy" <<EOF2
+#!/usr/bin/env bash
+for a in "\$@"; do [ "\$a" = --server ] && { echo "simulated server failure" >&2; exit 1; }; done
+exec "$real_trivy" "\$@"
+EOF2
+  chmod +x "$work/shim3/trivy"
+  run_case "trivy scans standalone when the scan through the server fails" 0 "$work/trivy-step.sh" "$work/t-vuln" "${T[@]}" BLOCKING=false SERVER_URL="http://127.0.0.1:$port" PATH="$work/shim3:$PATH"
+  standalone_after "trivy after a failed server scan" 'failed; scanning standalone'
+  grep -q 'simulated server failure' "$(last_log)" && echo "ok   trivy tried the server before falling back" || { echo "FAIL trivy did not try the server"; fail=1; }
+fi
 
 # --- report-only must survive tool errors (workflow structure) -------------
 # continue-on-error is a workflow-level setting the step scripts cannot show,

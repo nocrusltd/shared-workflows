@@ -168,6 +168,39 @@ Inputs (all optional):
 | trivy | `severity` | `HIGH,CRITICAL` | Comma list of Trivy severities counted |
 | trivy | `image-ref` | empty | Also scan this image |
 | trivy | `ghcr-auth` | `false` | Log in to ghcr.io with the job token (caller grants `packages: read`) |
+| trivy | `trivy-server` | empty | URL of a Trivy server for the repository scan (`https://host[:port]`; `http` only for localhost or a Kubernetes service name); see below |
+
+### Trivy server (self-hosted runners)
+
+A standalone scan downloads the vulnerability database every run and unpacks
+it to about 1.8 GB on the runner's disk. On self-hosted runners that share a
+disk with other workloads, pass `trivy-server` with the URL of a Trivy server
+(`trivy server`) the runner can reach. The repository scan then asks that
+server, and the runner downloads only the misconfiguration checks (a few MB).
+
+- Trivy analyses the files on the runner and sends the server the results,
+  which the server keeps in its cache: file paths, dependency names and
+  versions, and misconfiguration findings. Those findings carry **source
+  excerpts**: the text of the lines each one points at. Point it only at a
+  server you run.
+- Over plain `http` that crosses the network unencrypted, and whoever can
+  alter the traffic can alter the result. So the URL must be `https`, except
+  where the traffic stays on one host or inside one cluster: `localhost` /
+  `127.0.0.1`, and a Kubernetes service name (ending `.svc` or
+  `.svc.cluster.local`). Any other `http` URL is refused.
+- The server is used only while it reports a vulnerability database no more
+  than 72 hours old, and not dated more than five minutes in the future (five
+  minutes allows for clock difference). A standalone scan always
+  downloads the current one; a stale server would return fewer findings
+  without failing. That is the server's own statement and cannot be checked
+  from the runner, so whoever turns on `blocking` with a server is relying on
+  that server being kept running and up to date.
+- The scan does not depend on the server. If it does not answer, its database
+  is too old, or the scan through it fails, the job scans standalone and says
+  so in the log; the job summary names where the database came from.
+- The image scan (`image-ref`) always runs standalone.
+
+Leave it empty on GitHub-hosted runners.
 
 ### Making it blocking
 

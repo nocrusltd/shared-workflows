@@ -33,7 +33,39 @@ name: Vulnerability and IaC scan (Trivy, shared)
 # pull_request (not pull_request_target): Trivy only reads files and pulls the
 # vulnerability database; it runs nothing from the repository and needs no
 # secret. Trivy downloads its databases from the public OCI registries on each
-# run.
+# run, unless a Trivy server is given.
+#
+# Client/server mode (input `trivy-server`, for self-hosted runners): the
+# vulnerability database unpacks to about 1.8 GB, and a standalone scan writes
+# all of it to the runner's disk every run. With `trivy-server` set to the URL
+# of a Trivy server (`trivy server`) the runner can reach, the repository scan
+# asks that server instead and downloads only the misconfiguration checks (a
+# few MB). Measured with Trivy 0.76.1 on one fixture: 1.8 GB against 2.6 MB
+# in the client's cache, same findings.
+#   - Trivy analyses the files on the runner and sends the server the
+#     results, which the server keeps in its cache: file paths, dependency
+#     names and versions, and the misconfiguration findings. Those findings
+#     carry SOURCE EXCERPTS: the text of the lines each one points at. Use
+#     only a server you run yourself.
+#   - Over plain http all of that crosses the network unencrypted, and
+#     whoever can alter the traffic can alter the result. So the URL must be
+#     https, except for the two cases where the traffic stays on one host or
+#     inside one cluster: localhost / 127.0.0.1, and a Kubernetes service
+#     name (ending .svc or .svc.cluster.local). Anything else over http is
+#     refused.
+#   - The server is used only while it reports a vulnerability database no
+#     more than 72 hours old, and not dated more than five minutes in the
+#     future (five minutes allows for clock difference). A standalone scan
+#     always downloads the current database; a server with a stale one would
+#     return fewer findings without failing, which matters most to a
+#     `blocking` caller. This is the server's own statement: a server that
+#     misreports its database cannot be caught from here, which is one more
+#     reason to use only a server you run.
+#   - The scan never depends on the server. If it does not answer, its
+#     database is too old, or the scan through it fails, the job scans
+#     standalone as before and says so in the log and the summary.
+#   - The image scan (`image-ref`) always runs standalone, so the registry
+#     token is only ever used by the Trivy process on the runner.
 
 on:
   workflow_call:
@@ -58,6 +90,10 @@ on:
         description: Log Trivy in to ghcr.io with the job token (caller must grant packages read).
         type: boolean
         default: false
+      trivy-server:
+        description: Optional URL of a Trivy server you run, for the repository scan (https://host[:port]; http only for localhost or a Kubernetes service name). Standalone when empty, unreachable or stale.
+        type: string
+        default: ""
 
 # No permissions block here on purpose: the job token gets exactly what the
 # CALLER grants (normally `contents: read`; add `packages: read` only for a
@@ -106,6 +142,9 @@ jobs:
           GHCR_AUTH: ${{ inputs.ghcr-auth }}
           GH_ACTOR: ${{ github.actor }}
           JOB_TOKEN: ${{ github.token }}
+          # Not TRIVY_SERVER: Trivy reads that name itself, which would put the
+          # image scan and the standalone fallback in client/server mode too.
+          SERVER_URL: ${{ inputs.trivy-server }}
           OUT_DIR: ${{ runner.temp }}/trivy-out
           TRIVY_CACHE_DIR: ${{ runner.temp }}/trivy-cache
           TRIVY_DISABLE_VEX_NOTICE: "true"
@@ -120,7 +159,77 @@ jobs:
           # flags only; .trivyignore is still honoured for triaged findings.
           common=(--config '' --severity "$SEVERITY" --quiet --exit-code 0)
           conv=(--config '' --severity "$SEVERITY" --exit-code 0 --format sarif)
-          trivy fs --scanners vuln,misconfig "${common[@]}" --format json --output "$OUT_DIR/fs.json" .
+          # Client/server mode for the repository scan only (see the header).
+          # The URL is host and port only: no credentials or path to end up
+          # in the log.
+          server=""
+          if [ -n "$SERVER_URL" ]; then
+            # The whole value must match: [[ =~ ]] anchors at the ends of the
+            # string, where grep would accept any one matching line of it.
+            # Nothing below this line prints a value that failed the check.
+            # Plain http only where the traffic stays on this host or inside
+            # one cluster (see the header); everything else must be https.
+            https_re='^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$'
+            http_re='^http://(localhost|127\.0\.0\.1|[A-Za-z0-9.-]+\.svc(\.cluster\.local)?)(:[0-9]{1,5})?$'
+            url_ok=0
+            if [[ "$SERVER_URL" =~ $https_re || "$SERVER_URL" =~ $http_re ]]; then
+              url_ok=1
+              # A port, when given, is 1-65535 (10#: leading zeros are not octal).
+              if [[ "$SERVER_URL" =~ :([0-9]+)$ ]]; then
+                port=$((10#${BASH_REMATCH[1]}))
+                if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then url_ok=0; fi
+              fi
+            fi
+            [ "$url_ok" = 1 ] \
+              || { echo "::error::trivy-server must be https://host[:port] with a port from 1 to 65535; plain http is accepted only for localhost, 127.0.0.1 and Kubernetes service names (*.svc, *.svc.cluster.local)"; exit 2; }
+            # Use the server only if it reports a vulnerability database no
+            # older than max_age_h (see the header); the age is counted in
+            # started hours, so exactly 72 hours passes and anything more does
+            # not. A server that does not answer /version, reports no database
+            # there, gives a date this cannot read, or one more than five
+            # minutes in the future, counts as away.
+            max_age_h=72
+            age_h="$(curl -fsS --max-time 5 "$SERVER_URL/version" 2>/dev/null | python3 -I -c '
+          import datetime, json, re, sys
+          try:
+              stamp = json.load(sys.stdin)["VulnerabilityDB"]["UpdatedAt"]
+              # RFC 3339 as Go writes it: any number of fraction digits, Z or an offset.
+              m = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?(Z|[+-]\d\d:\d\d)", stamp)
+              zone = "+0000" if m.group(3) == "Z" else m.group(3).replace(":", "")
+              t = datetime.datetime.strptime(m.group(1) + zone, "%Y-%m-%dT%H:%M:%S%z")
+              t += datetime.timedelta(seconds=float(m.group(2) or 0))
+              age = (datetime.datetime.now(datetime.timezone.utc) - t).total_seconds()
+              if age < -300:
+                  raise ValueError("dated in the future")
+              # Whole hours, rounded UP: 72 h and a minute is 73, over the limit.
+              print(max(0, -int(-age // 3600)))
+          except Exception:
+              print("unknown")
+          ')" || age_h=unknown
+            case "$age_h" in
+              ''|*[!0-9]*)
+                echo "::warning::Trivy server $SERVER_URL did not answer, or did not report a usable age for its vulnerability database; scanning standalone (this job downloads the database)"
+                ;;
+              *)
+                if [ "$age_h" -le "$max_age_h" ]; then
+                  server="$SERVER_URL"
+                else
+                  echo "::warning::Trivy server $SERVER_URL has a vulnerability database $age_h hours old (limit $max_age_h); scanning standalone (this job downloads the database)"
+                fi
+                ;;
+            esac
+          fi
+          fs=(fs --scanners vuln,misconfig "${common[@]}" --format json --output "$OUT_DIR/fs.json")
+          export DB_SOURCE="downloaded by this job"
+          if [ -n "$server" ] && trivy "${fs[@]}" --server "$server" .; then
+            DB_SOURCE="Trivy server $server (database no more than $age_h hours old)"
+          else
+            if [ -n "$server" ]; then
+              echo "::warning::The scan through Trivy server $server failed; scanning standalone (this job downloads the vulnerability database)"
+              rm -f "$OUT_DIR/fs.json"
+            fi
+            trivy "${fs[@]}" .
+          fi
           trivy convert "${conv[@]}" --output "$OUT_DIR/fs.sarif" "$OUT_DIR/fs.json" || { rm -f "$OUT_DIR/fs.sarif"; exit 1; }
           if [ -n "$IMAGE_REF" ]; then
             if [ "$GHCR_AUTH" = "true" ]; then
@@ -136,6 +245,7 @@ jobs:
           summary = open(os.environ["GITHUB_STEP_SUMMARY"], "a")
           total = 0
           print("## Trivy scan (severity: %s)\n" % os.environ["SEVERITY"], file=summary)
+          print("Vulnerability database for the repository scan: %s\n" % os.environ["DB_SOURCE"], file=summary)
           for name in ("fs", "image"):
               p = os.path.join(out, name + ".json")
               if not os.path.exists(p):
