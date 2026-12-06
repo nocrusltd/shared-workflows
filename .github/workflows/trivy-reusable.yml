@@ -237,16 +237,26 @@ jobs:
           # environment: a command line can be read in process listings and
           # audit logs. It is added to a list the runner already sets there,
           # so files the runner keeps out of every scan stay out of this one.
+          # Trivy reads such a list as comma-separated if it has a comma and
+          # as separated by white space if it has none. The name is added
+          # after a comma, so a list without one is first rewritten with
+          # commas; a list with a comma is passed on as it is.
           # Without a random value the server is not used.
-          entry=""
+          skipped=""
           if [ -n "$server" ]; then
-            entry="$(python3 -I -c 'import secrets; print(secrets.token_hex(32))' 2>/dev/null)" || entry=""
-            if [[ ! "$entry" =~ ^[0-9a-f]{64}$ ]]; then
+            skipped="$(python3 -I -c '
+          import os, secrets
+          kept = os.environ.get("TRIVY_SKIP_FILES", "")
+          if "," not in kept:
+              kept = ",".join(kept.split())
+          print((kept + "," if kept else "") + "scan-entry-" + secrets.token_hex(32))
+          ' 2>/dev/null)" || skipped=""
+            if [[ ! "$skipped" =~ (^|,)scan-entry-[0-9a-f]{64}$ ]]; then
               echo "::warning::Could not make a random cache entry name for the scan through Trivy server $server; scanning standalone (this job downloads the vulnerability database)"
               server=""
             fi
           fi
-          if [ -n "$server" ] && TRIVY_SKIP_FILES="${TRIVY_SKIP_FILES:+$TRIVY_SKIP_FILES,}scan-entry-$entry" trivy "${fs[@]}" --server "$server" .; then
+          if [ -n "$server" ] && TRIVY_SKIP_FILES="$skipped" trivy "${fs[@]}" --server "$server" .; then
             DB_SOURCE="Trivy server $server (database no more than $age_h hours old)"
           else
             if [ -n "$server" ]; then

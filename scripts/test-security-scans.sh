@@ -14,7 +14,8 @@
 #     the same findings standalone; each scan through the server uses a cache
 #     entry of its own under a random name, which is never on a command line
 #     or in the output, and is added to any skipped files the runner already
-#     sets; without a random name the server is not used; a URL that is not exactly https://host[:port]
+#     sets (a white-space list is rewritten with commas first); without a
+#     random name the server is not used; a URL that is not exactly https://host[:port]
 #     (or http to this host or a Kubernetes service name) is refused without
 #     being printed.
 # Needs zizmor, trivy, git and curl on PATH (the test workflow installs the pinned,
@@ -472,6 +473,35 @@ EOF2
     echo "ok   the entry name is added to the runner's own skipped files"
   else
     echo "FAIL the entry name is not added to the runner's own skipped files"; fail=1
+  fi
+  # Trivy reads a list without a comma as separated by white space. Adding
+  # the name after a comma would turn such a list into one odd file name, so
+  # it is rewritten with commas first. Here the runner skips both files.
+  run_case "trivy keeps a white-space list of the runner's skipped files" 0 "$work/trivy-step.sh" "$work/t-vuln" "${T[@]}" BLOCKING=false SERVER_URL="http://127.0.0.1:$port" TRIVY_CACHE_DIR="$work/client-cache" TRIVY_SKIP_FILES=$'package-lock.json \t Dockerfile' PATH="$work/shim4:$PATH"
+  used_server "trivy with a white-space list of skipped files"
+  if [ -s "$(dirname "$LAST_SUMMARY")/out/fs.json" ] && [ -z "$(signature)" ]; then
+    echo "ok   neither file of the white-space list is in the result of the scan through the server"
+  else
+    echo "FAIL the scan through the server did not skip the files of a white-space list:"; signature; fail=1
+  fi
+  if [ "$(wc -l < "$work/entry.names" | tr -d ' ')" = 4 ] && tail -n 1 "$work/entry.names" | grep -Eq '^package-lock\.json,Dockerfile,scan-entry-[0-9a-f]{64}$'; then
+    echo "ok   a white-space list is rewritten with commas before the entry name is added"
+  else
+    echo "FAIL a white-space list is not rewritten with commas before the entry name is added"; fail=1
+  fi
+  # A list with a comma is read on commas only, white space and all, and is
+  # passed on as it is.
+  run_case "trivy keeps a comma list of the runner's skipped files as it is" 0 "$work/trivy-step.sh" "$work/t-vuln" "${T[@]}" BLOCKING=false SERVER_URL="http://127.0.0.1:$port" TRIVY_CACHE_DIR="$work/client-cache" TRIVY_SKIP_FILES='package-lock.json,no such file' PATH="$work/shim4:$PATH"
+  used_server "trivy with a comma list of skipped files"
+  if signature | grep -q '^misconfig Dockerfile ' && ! signature | grep -q 'package-lock.json'; then
+    echo "ok   the comma list still skips its file in the scan through the server"
+  else
+    echo "FAIL the scan through the server did not skip the file of a comma list:"; signature; fail=1
+  fi
+  if [ "$(wc -l < "$work/entry.names" | tr -d ' ')" = 5 ] && tail -n 1 "$work/entry.names" | grep -Eq '^package-lock\.json,no such file,scan-entry-[0-9a-f]{64}$'; then
+    echo "ok   a comma list is passed on as it is, with the entry name added"
+  else
+    echo "FAIL a comma list is not passed on as it is"; fail=1
   fi
 fi
 
