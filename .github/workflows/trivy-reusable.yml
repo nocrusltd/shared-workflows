@@ -170,8 +170,17 @@ jobs:
             # one cluster (see the header); everything else must be https.
             https_re='^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$'
             http_re='^http://(localhost|127\.0\.0\.1|[A-Za-z0-9.-]+\.svc(\.cluster\.local)?)(:[0-9]{1,5})?$'
-            [[ "$SERVER_URL" =~ $https_re || "$SERVER_URL" =~ $http_re ]] \
-              || { echo "::error::trivy-server must be https://host[:port]; plain http is accepted only for localhost, 127.0.0.1 and Kubernetes service names (*.svc, *.svc.cluster.local)"; exit 2; }
+            url_ok=0
+            if [[ "$SERVER_URL" =~ $https_re || "$SERVER_URL" =~ $http_re ]]; then
+              url_ok=1
+              # A port, when given, is 1-65535 (10#: leading zeros are not octal).
+              if [[ "$SERVER_URL" =~ :([0-9]+)$ ]]; then
+                port=$((10#${BASH_REMATCH[1]}))
+                if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then url_ok=0; fi
+              fi
+            fi
+            [ "$url_ok" = 1 ] \
+              || { echo "::error::trivy-server must be https://host[:port] with a port from 1 to 65535; plain http is accepted only for localhost, 127.0.0.1 and Kubernetes service names (*.svc, *.svc.cluster.local)"; exit 2; }
             # Use the server only if it reports a vulnerability database no
             # older than max_age_h (see the header); the age is counted in
             # started hours, so exactly 72 hours passes and anything more does

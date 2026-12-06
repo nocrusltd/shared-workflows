@@ -242,11 +242,16 @@ refused "a trivy-server URL with a trailing newline" $'http://127.0.0.1:1\n'
 # .invalid never resolve, so no request leaves the machine if the check is lost.
 refused "a plain-http trivy-server URL to another host" 'http://server.example:4954'
 refused "a plain-http URL that only starts like a service name" 'http://x.svc.example:4954'
+refused "a trivy-server port above 65535" 'https://server.invalid:65536'
+refused "a trivy-server port of 0" 'https://server.invalid:0'
 accepted() { # name value: the value passes the check (nothing answers, so the scan runs standalone)
   run_case "trivy accepts $1" 0 "$work/trivy-step.sh" "$work/t-vuln" "${T[@]}" BLOCKING=false SERVER_URL="$2"
   grep -q 'did not answer' "$(last_log)" && echo "ok   trivy tried $1" || { echo "FAIL trivy did not try $1"; fail=1; }
 }
 accepted "an https trivy-server URL" 'https://server.invalid:4954'
+accepted "an https trivy-server URL without a port" 'https://server.invalid'
+accepted "the highest port" 'https://server.invalid:65535'
+accepted "a port written with leading zeros" 'https://server.invalid:00089'
 accepted "a plain-http Kubernetes service name" 'http://trivy-server.ci.svc:4954'
 accepted "a plain-http cluster-local service name" 'http://trivy-server.ci.svc.cluster.local:4954'
 
