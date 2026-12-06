@@ -54,7 +54,8 @@ name: Vulnerability and IaC scan (Trivy, shared)
 #     name (ending .svc or .svc.cluster.local). Anything else over http is
 #     refused.
 #   - The server is used only while it reports a vulnerability database no
-#     more than 72 hours old (and not dated in the future). A standalone scan
+#     more than 72 hours old, and not dated more than five minutes in the
+#     future (five minutes allows for clock difference). A standalone scan
 #     always downloads the current database; a server with a stale one would
 #     return fewer findings without failing, which matters most to a
 #     `blocking` caller. This is the server's own statement: a server that

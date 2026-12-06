@@ -189,7 +189,8 @@ server, and the runner downloads only the misconfiguration checks (a few MB).
   `127.0.0.1`, and a Kubernetes service name (ending `.svc` or
   `.svc.cluster.local`). Any other `http` URL is refused.
 - The server is used only while it reports a vulnerability database no more
-  than 72 hours old, and not dated in the future. A standalone scan always
+  than 72 hours old, and not dated more than five minutes in the future (five
+  minutes allows for clock difference). A standalone scan always
   downloads the current one; a stale server would return fewer findings
   without failing. That is the server's own statement and cannot be checked
   from the runner, so whoever turns on `blocking` with a server is relying on
