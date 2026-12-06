@@ -178,12 +178,22 @@ disk with other workloads, pass `trivy-server` with the URL of a Trivy server
 (`trivy server`) the runner can reach. The repository scan then asks that
 server, and the runner downloads only the misconfiguration checks (a few MB).
 
-- The server receives, and keeps in its cache, what the scan found in the
-  repository: file paths, dependency names and versions, and misconfiguration
-  findings with the lines they point at. Point it only at a server you run.
-- The scan does not depend on the server. If it does not answer `/healthz`,
-  or the scan through it fails, the job scans standalone and says so in the
-  log; the job summary names where the database came from.
+- Trivy analyses the files on the runner and sends the server the results,
+  which the server keeps in its cache: file paths, dependency names and
+  versions, and misconfiguration findings. Those findings carry **source
+  excerpts**: the text of the lines each one points at. Point it only at a
+  server you run.
+- Over plain `http` that crosses the network unencrypted, and whoever can
+  alter the traffic can alter the result. Use `http` only on a network you
+  control end to end (for example inside one cluster), `https` otherwise.
+- The server is used only while it reports a vulnerability database no more
+  than 72 hours old. A standalone scan always downloads the current one; a
+  stale server would return fewer findings without failing. Whoever turns on
+  `blocking` with a server is relying on that server being kept running and
+  up to date.
+- The scan does not depend on the server. If it does not answer, its database
+  is too old, or the scan through it fails, the job scans standalone and says
+  so in the log; the job summary names where the database came from.
 - The image scan (`image-ref`) always runs standalone.
 
 Leave it empty on GitHub-hosted runners.

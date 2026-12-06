@@ -42,13 +42,22 @@ name: Vulnerability and IaC scan (Trivy, shared)
 # asks that server instead and downloads only the misconfiguration checks (a
 # few MB). Measured with Trivy 0.76.1 on one fixture: 1.8 GB against 2.6 MB
 # in the client's cache, same findings.
-#   - The server is sent, and keeps in its cache, what the scan found in the
-#     repository: file paths, dependency names and versions, and the
-#     misconfiguration findings with the lines they point at. Use only a
-#     server you run yourself. Source files are not uploaded.
-#   - The scan never depends on the server. If it does not answer its health
-#     check, or the scan through it fails, the job scans standalone as before
-#     and says so in the log and the summary.
+#   - Trivy analyses the files on the runner and sends the server the
+#     results, which the server keeps in its cache: file paths, dependency
+#     names and versions, and the misconfiguration findings. Those findings
+#     carry SOURCE EXCERPTS: the text of the lines each one points at. Use
+#     only a server you run yourself.
+#   - Over plain http all of that crosses the network unencrypted, and
+#     whoever can alter the traffic can alter the result. Use http only on a
+#     network you control end to end (for example inside one cluster), https
+#     otherwise.
+#   - The server is used only while it reports a vulnerability database no
+#     more than 72 hours old. A standalone scan always downloads the current
+#     database; a server with a stale one would return fewer findings without
+#     failing, which matters most to a `blocking` caller.
+#   - The scan never depends on the server. If it does not answer, its
+#     database is too old, or the scan through it fails, the job scans
+#     standalone as before and says so in the log and the summary.
 #   - The image scan (`image-ref`) always runs standalone, so the registry
 #     token is only ever used by the Trivy process on the runner.
 
@@ -76,7 +85,7 @@ on:
         type: boolean
         default: false
       trivy-server:
-        description: Optional URL (http(s)://host[:port]) of a Trivy server for the repository scan; standalone when empty or unreachable.
+        description: Optional URL (http(s)://host[:port]) of a Trivy server you run, for the repository scan; standalone when empty, unreachable or stale.
         type: string
         default: ""
 
@@ -149,18 +158,43 @@ jobs:
           # in the log.
           server=""
           if [ -n "$SERVER_URL" ]; then
-            echo "$SERVER_URL" | grep -Eq '^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?$' \
+            # The whole value must match: [[ =~ ]] anchors at the ends of the
+            # string, where grep would accept any one matching line of it.
+            # Nothing below this line prints a value that failed the check.
+            url_re='^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?$'
+            [[ "$SERVER_URL" =~ $url_re ]] \
               || { echo "::error::trivy-server must be http(s)://host[:port]"; exit 2; }
-            if curl -fsS --max-time 5 -o /dev/null "$SERVER_URL/healthz"; then
-              server="$SERVER_URL"
-            else
-              echo "::warning::Trivy server $SERVER_URL did not answer its health check; scanning standalone (this job downloads the vulnerability database)"
-            fi
+            # Use the server only if it reports a vulnerability database no
+            # older than max_age_h (see the header). A server that does not
+            # answer /version, or reports no database there, counts as away.
+            max_age_h=72
+            age_h="$(curl -fsS --max-time 5 "$SERVER_URL/version" 2>/dev/null | python3 -I -c '
+          import datetime, json, sys
+          try:
+              t = json.load(sys.stdin)["VulnerabilityDB"]["UpdatedAt"]
+              t = datetime.datetime.strptime(t[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=datetime.timezone.utc)
+              age = datetime.datetime.now(datetime.timezone.utc) - t
+              print(max(0, int(age.total_seconds() // 3600)))
+          except Exception:
+              print("unknown")
+          ')" || age_h=unknown
+            case "$age_h" in
+              ''|*[!0-9]*)
+                echo "::warning::Trivy server $SERVER_URL did not answer, or did not report the age of its vulnerability database; scanning standalone (this job downloads the database)"
+                ;;
+              *)
+                if [ "$age_h" -le "$max_age_h" ]; then
+                  server="$SERVER_URL"
+                else
+                  echo "::warning::Trivy server $SERVER_URL has a vulnerability database $age_h hours old (limit $max_age_h); scanning standalone (this job downloads the database)"
+                fi
+                ;;
+            esac
           fi
           fs=(fs --scanners vuln,misconfig "${common[@]}" --format json --output "$OUT_DIR/fs.json")
           export DB_SOURCE="downloaded by this job"
           if [ -n "$server" ] && trivy "${fs[@]}" --server "$server" .; then
-            DB_SOURCE="Trivy server $server"
+            DB_SOURCE="Trivy server $server (database $age_h hours old)"
           else
             if [ -n "$server" ]; then
               echo "::warning::The scan through Trivy server $server failed; scanning standalone (this job downloads the vulnerability database)"
